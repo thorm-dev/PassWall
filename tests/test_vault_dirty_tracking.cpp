@@ -14,6 +14,7 @@
 #include <QLockFile>
 #include <QScopeGuard>
 #include <QSettings>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QUuid>
 #include <sodium.h>
@@ -41,9 +42,6 @@ struct Probe {
     int opens = 0;
     int syncs = 0;
     int statusCalls = 0;
-    int failStatusAt = 0;
-    bool failSync = false;
-    bool failDirectorySync = false;
     CommitFault commit = CommitFault::None;
     std::function<void()> beforeOpen;
     std::function<void()> beforeBegin;
@@ -108,18 +106,12 @@ extern "C" int __real_fsync(int);
 extern "C" int __wrap_fsync(int fd)
 {
     if (active) {
-        struct stat info {};
-        if (active->failDirectorySync && ::fstat(fd, &info) == 0 && S_ISDIR(info.st_mode)) {
-            errno = EIO;
-            return -1;
-        }
         char link[64], target[4096];
         const int count = std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
         const auto length = count > 0 ? ::readlink(link, target, sizeof(target)) : -1;
         if (length == active->nativeConfig.size()
             && std::memcmp(target, active->nativeConfig.constData(), length) == 0) {
             ++active->syncs;
-            if (active->failSync) { errno = EIO; return -1; }
         }
     }
     return __real_fsync(fd);
@@ -128,9 +120,8 @@ extern "C" QSettings::Status realStatus(const QSettings*) asm("__real__ZNK9QSett
 extern "C" QSettings::Status wrappedStatus(const QSettings*) asm("__wrap__ZNK9QSettings6statusEv");
 extern "C" QSettings::Status wrappedStatus(const QSettings* settings)
 {
-    if (active && settings->fileName() == active->config
-        && ++active->statusCalls == active->failStatusAt)
-        return QSettings::AccessError;
+    if (active && settings->fileName() == active->config)
+        ++active->statusCalls;
     return realStatus(settings);
 }
 
@@ -139,7 +130,7 @@ class VaultDirtyTrackingTest : public ::testing::Test {
 protected:
     QTemporaryDir directory;
     QString path, config, error;
-    VaultRegistration registered;
+    VaultFileIdentity identity;
     passwall::core::SecureBuffer key{0};
     Credential original;
     Probe probe;
@@ -156,15 +147,52 @@ protected:
         ASSERT_TRUE(config.startsWith(directory.path() + '/'));
         path = directory.filePath("main.db");
         makeVault(path);
-        key = passwall::core::SecureBuffer(passwall::core::KeySize);
-        std::fill_n(key.data(), key.size(), 0x42);
+        issueFictitiousKey();
         original = fictitious();
         std::string failure;
-        ASSERT_TRUE(CredentialService::add(path.toStdString(), key, original, failure)) << failure;
-        ASSERT_EQ(VaultPreferencesStore().recognizeOrRegister(path, registered, error),
-                  VaultRecognition::Registered) << error.toStdString();
+        // Synthetic schema/key fixture: capture identity before the first CRUD,
+        // just as the real lifecycle returns it to an authenticated session.
+        ASSERT_TRUE(VaultPreferencesStore::inspectVault(path, identity, error)) << error.toStdString();
+        ASSERT_TRUE(CredentialService::add(path.toStdString(), key, original, failure,
+            BackupTriggerMode::Generational, &identity)) << failure;
+        // Old data is an opaque adversarial fixture, not an authorization.
+        QSettings settings(config, QSettings::IniFormat);
+        const QJsonObject file{{"path", identity.path},
+            {"vaultId", QString::fromLatin1(identity.vaultId.toHex())},
+            {"device", QString::number(identity.device)}, {"inode", QString::number(identity.inode)},
+            {"birthTime", identity.birthTime}};
+        const QJsonObject record{{"localId", QStringLiteral("fictitious-retired-id")},
+            {"file", file}, {"backupRequired", false},
+            {"backup", QJsonObject{{"automatic", true}, {"directory", directory.filePath("unused")},
+                {"retainedVersions", 7}}}};
+        settings.setValue("vaultRegistry/data", QJsonDocument(QJsonObject{{"version", 1},
+            {"vaults", QJsonArray{record}}}).toJson(QJsonDocument::Compact));
+        settings.sync();
+        ASSERT_EQ(settings.status(), QSettings::NoError);
         probe.config = config;
         probe.nativeConfig = QFile::encodeName(config);
+    }
+    // This fixture deliberately uses synthetic metadata and a public test key,
+    // not a real wrapped DEK. Reissue it only to model a fresh test session;
+    // the real password-based unlock path is tested in the lifecycle suite.
+    void issueFictitiousKey()
+    {
+        key = passwall::core::SecureBuffer(passwall::core::KeySize);
+        std::fill_n(key.data(), key.size(), 0x42);
+    }
+    void expectInvalidatedSession()
+    {
+        ASSERT_TRUE(key.empty());
+        Probe rejected;
+        std::vector<passwall::models::CredentialSummary> values;
+        std::string failure;
+        {
+            ProbeScope scope(rejected);
+            EXPECT_FALSE(CredentialService::listSummaries(path.toStdString(), key, values, failure));
+            EXPECT_FALSE(mutate(0));
+        }
+        EXPECT_TRUE(values.empty());
+        EXPECT_EQ(rejected.opens, 0);
     }
     void makeVault(const QString& target)
     {
@@ -174,44 +202,20 @@ protected:
         metadata.vaultId.fill(0x33); // Same cryptographic ID across these fictitious copies.
         ASSERT_TRUE(VaultStorage::writeMetadata(target.toStdString(), metadata, failure));
     }
-    void enable(const QString& id = {})
-    {
-        ASSERT_TRUE(VaultPreferencesStore().updatePreferences(id.isEmpty() ? registered.localId : id,
-            {true, directory.filePath("unused-destination"), 7}, error)) << error.toStdString();
-        // This suite exercises post-initial-backup mutation tracking. Step 4
-        // now marks activation itself dirty; fixture-only reset, no public clear.
-        const auto target = id.isEmpty() ? registered.localId : id;
-        rawRegistry([&](auto& root) {
-            auto array = root["vaults"].toArray();
-            for (qsizetype i = 0; i < array.size(); ++i) {
-                auto value = array[i].toObject();
-                if (value["localId"].toString() == target) { value["backupRequired"] = false; array[i] = value; }
-            }
-            root["vaults"] = array;
-        });
-    }
-    VaultRegistration record(const QString& id = {})
-    {
-        QVector<VaultRegistration> records;
-        EXPECT_TRUE(VaultPreferencesStore().list(records, error)) << error.toStdString();
-        const auto wanted = id.isEmpty() ? registered.localId : id;
-        for (const auto& entry : records) if (entry.localId == wanted) return entry;
-        ADD_FAILURE() << "Missing fictitious local registration";
-        return {};
-    }
     bool mutate(int operation, const QString& target = {},
-        BackupTriggerMode triggerMode = BackupTriggerMode::Historical)
+        const VaultFileIdentity* expected = nullptr, bool withoutIdentity = false)
     {
         const auto file = (target.isEmpty() ? path : target).toStdString();
+        const auto* session = withoutIdentity ? nullptr : (expected ? expected : &identity);
         std::string failure;
         auto value = fictitious();
         value.id = original.id;
         value.version = original.version;
         const bool ok = operation == 0
-            ? CredentialService::add(file, key, value, failure, triggerMode)
+            ? CredentialService::add(file, key, value, failure, BackupTriggerMode::Generational, session)
             : operation == 1
-                ? CredentialService::update(file, key, value, failure, triggerMode)
-                : CredentialService::remove(file, key, original.id, failure, triggerMode);
+                ? CredentialService::update(file, key, value, failure, BackupTriggerMode::Generational, session)
+                : CredentialService::remove(file, key, original.id, failure, BackupTriggerMode::Generational, session);
         error = QString::fromStdString(failure);
         return ok;
     }
@@ -233,40 +237,96 @@ protected:
     }
 };
 
-TEST_F(VaultDirtyTrackingTest, DisabledBackupsAllowAllCrudWithoutChangingTheRegistry)
+TEST_F(VaultDirtyTrackingTest, GenerationalSessionIdentityAllowsAllCrudWithoutRegistryWrites)
 {
+    const auto expected = identity;
     const auto before = bytes(config);
-    for (int operation = 0; operation < 3; ++operation) ASSERT_TRUE(mutate(operation));
-    EXPECT_FALSE(record().backupRequired);
-    EXPECT_EQ(bytes(config), before);
-}
-
-TEST_F(VaultDirtyTrackingTest, ExplicitHistoricalModeStillPersistsIntentBeforeSqlite)
-{
-    enable();
-    bool observed = false;
-    probe.beforeOpen = [&] {
-        observed = true;
-        EXPECT_TRUE(record().backupRequired);
-    };
-    { ProbeScope scope(probe);
-      ASSERT_TRUE(mutate(0, {}, BackupTriggerMode::Historical)) << error.toStdString(); }
-    EXPECT_TRUE(observed);
-    EXPECT_TRUE(record().backupRequired);
-}
-
-TEST_F(VaultDirtyTrackingTest, GenerationalCrudNeverWritesHistoricalBackupState)
-{
-    enable();
-    const QByteArray before = bytes(config);
-    for (const int operation : {0, 1, 2})
-        ASSERT_TRUE(mutate(operation, {}, BackupTriggerMode::Generational))
+    for (int operation : {0, 1, 2})
+        ASSERT_TRUE(mutate(operation, {}, &expected))
             << error.toStdString();
+    EXPECT_EQ(entryCount(), 1);
     EXPECT_EQ(bytes(config), before);
-    const auto current = record();
-    EXPECT_FALSE(current.backupRequired);
-    EXPECT_FALSE(current.automaticSuspended);
-    EXPECT_TRUE(current.backupAttempt.isEmpty());
+}
+
+TEST_F(VaultDirtyTrackingTest, GenerationalSessionAllowsAllCrudAfterMovingRegisteredVault)
+{
+    const auto moved = directory.filePath("moved-authenticated.db");
+    ASSERT_TRUE(QFile::rename(path, moved));
+    VaultFileIdentity expected;
+    ASSERT_TRUE(VaultPreferencesStore::inspectVault(moved, expected, error)) << error.toStdString();
+    EXPECT_EQ(expected.device, identity.device);
+    EXPECT_EQ(expected.inode, identity.inode);
+    EXPECT_EQ(expected.vaultId, identity.vaultId);
+    const auto configuration = bytes(config);
+    const auto before = bytes(moved);
+    // The previous session and callers without a session identity stay fenced.
+    { ProbeScope scope(probe);
+      EXPECT_FALSE(mutate(0, moved, &identity));
+      EXPECT_FALSE(mutate(0, moved, nullptr, true)); }
+    EXPECT_EQ(probe.opens, 0);
+    EXPECT_EQ(bytes(moved), before);
+    for (int operation : {0, 1, 2})
+        ASSERT_TRUE(mutate(operation, moved, &expected))
+            << error.toStdString();
+    path = moved;
+    EXPECT_EQ(entryCount(), 1);
+    EXPECT_EQ(bytes(config), configuration);
+}
+
+TEST_F(VaultDirtyTrackingTest, GenerationalNewSessionAllowsCopyAtOrdinarilyRegisteredPath)
+{
+    const auto retained = directory.filePath("retained-authenticated.db");
+    ASSERT_TRUE(QFile::rename(path, retained));
+    ASSERT_TRUE(QFile::copy(retained, path));
+    VaultFileIdentity expected;
+    ASSERT_TRUE(VaultPreferencesStore::inspectVault(path, expected, error)) << error.toStdString();
+    ASSERT_NE(expected.inode, identity.inode);
+    EXPECT_EQ(expected.vaultId, identity.vaultId);
+    const auto configuration = bytes(config), originalBefore = bytes(retained);
+    { ProbeScope scope(probe);
+      EXPECT_FALSE(mutate(0, {}, &identity));
+      EXPECT_FALSE(mutate(0, {}, nullptr, true)); }
+    EXPECT_EQ(probe.opens, 0);
+    ASSERT_TRUE(mutate(0, {}, &expected)) << error.toStdString();
+    EXPECT_EQ(entryCount(), 2);
+    EXPECT_EQ(bytes(retained), originalBefore);
+    EXPECT_EQ(bytes(config), configuration);
+}
+
+TEST_F(VaultDirtyTrackingTest, GenerationalSessionRejectsSameLineagePhysicalSubstitutionWithoutRegistry)
+{
+    const auto expected = identity;
+    const auto moved = directory.filePath("original-retained.db");
+    ASSERT_TRUE(QFile::rename(path, moved));
+    ASSERT_TRUE(QFile::copy(moved, path)); // Same family and key, different physical file.
+    ASSERT_TRUE(QFile::remove(config)); // Fixture only: no historical recovery evidence.
+    const auto before = bytes(path), originalBefore = bytes(moved);
+    for (int operation : {0, 1, 2}) {
+        ProbeScope scope(probe);
+        EXPECT_FALSE(mutate(operation, {}, &expected));
+        EXPECT_TRUE(error.contains("session authentifiée")) << error.toStdString();
+    }
+    EXPECT_EQ(probe.opens, 0);
+    EXPECT_EQ(bytes(path), before);
+    EXPECT_EQ(bytes(moved), originalBefore);
+    EXPECT_FALSE(QFileInfo::exists(config));
+}
+
+TEST_F(VaultDirtyTrackingTest, GenerationalSessionRejectsDifferentLineageBeforeTransaction)
+{
+    auto expected = identity;
+    expected.vaultId = QByteArray(16, 'x');
+    const auto before = bytes(path), configuration = bytes(config);
+    int transactions = 0;
+    probe.beforeBegin = [&] { ++transactions; };
+    for (int operation : {0, 1, 2}) {
+        ProbeScope scope(probe);
+        EXPECT_FALSE(mutate(operation, {}, &expected));
+        EXPECT_TRUE(error.contains("Lignée de la session authentifiée")) << error.toStdString();
+    }
+    EXPECT_EQ(transactions, 0);
+    EXPECT_EQ(bytes(path), before);
+    EXPECT_EQ(bytes(config), configuration);
 }
 
 TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionIgnoresMalformedOrdinaryBackupFields)
@@ -282,7 +342,7 @@ TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionIgnoresMalformedOrdinaryBack
         root["vaults"] = array;
     });
     const QByteArray configuration = bytes(config);
-    ASSERT_TRUE(mutate(0, {}, BackupTriggerMode::Generational)) << error.toStdString();
+    ASSERT_TRUE(mutate(0, {})) << error.toStdString();
     EXPECT_EQ(bytes(config), configuration);
 }
 
@@ -300,7 +360,7 @@ TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionAllowsAbsentOrdinaryBackupFi
         root["vaults"] = array;
     });
     const QByteArray configuration = bytes(config);
-    ASSERT_TRUE(mutate(0, {}, BackupTriggerMode::Generational)) << error.toStdString();
+    ASSERT_TRUE(mutate(0, {})) << error.toStdString();
     EXPECT_EQ(bytes(config), configuration);
 }
 
@@ -308,7 +368,7 @@ TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionAllowsAbsentConfigurationWit
 {
     ASSERT_TRUE(QFile::remove(config));
     ASSERT_FALSE(QFileInfo::exists(config));
-    ASSERT_TRUE(mutate(0, {}, BackupTriggerMode::Generational)) << error.toStdString();
+    ASSERT_TRUE(mutate(0, {})) << error.toStdString();
     EXPECT_FALSE(QFileInfo::exists(config));
 }
 
@@ -331,14 +391,14 @@ TEST_F(VaultDirtyTrackingTest, AdmittedMetadataRequiresTheExactLiveBusinessCapab
     EXPECT_FALSE(failure.empty());
 }
 
-TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionStillBlocksActiveHistoricalRecovery)
+TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionIgnoresAbandonedEvidenceWithAuthenticatedIdentity)
 {
     rawRegistry([&](QJsonObject& root) {
         auto vaults = root["vaults"].toArray();
         bool found = false;
         for (qsizetype i = 0; i < vaults.size(); ++i) {
             auto item = vaults[i].toObject();
-            if (item["localId"].toString() != registered.localId) continue;
+            if (item["localId"].toString() != QStringLiteral("fictitious-retired-id")) continue;
 
             const QJsonObject identity = item["file"].toObject();
             ASSERT_FALSE(identity.isEmpty());
@@ -359,15 +419,21 @@ TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionStillBlocksActiveHistoricalR
         root["vaults"] = vaults;
     });
 
-    const QByteArray before = bytes(path);
-    { ProbeScope scope(probe);
-      EXPECT_FALSE(mutate(0, {}, BackupTriggerMode::Generational)); }
-    EXPECT_EQ(probe.opens, 0);
-    EXPECT_EQ(bytes(path), before);
-    EXPECT_TRUE(error.contains(QStringLiteral("récupération"), Qt::CaseInsensitive));
+    const auto configuration = bytes(config);
+    ASSERT_TRUE(mutate(0, {}, &identity)) << error.toStdString();
+    EXPECT_EQ(bytes(config), configuration);
+    const auto moved = directory.filePath("formerly-fenced-moved.db");
+    ASSERT_TRUE(QFile::rename(path, moved));
+    auto expected = identity;
+    const auto movedBefore = bytes(moved);
+    EXPECT_FALSE(mutate(0, moved, &expected));
+    EXPECT_EQ(bytes(moved), movedBefore);
+    expected.path = moved;
+    ASSERT_TRUE(mutate(0, moved, &expected)) << error.toStdString();
+    EXPECT_EQ(bytes(config), configuration);
 }
 
-TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionFailsClosedOnMalformedRecoveryEvidence)
+TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionIgnoresMalformedAbandonedEvidence)
 {
     rawRegistry([](auto& root) {
         auto array = root["vaults"].toArray();
@@ -376,11 +442,8 @@ TEST_F(VaultDirtyTrackingTest, GenerationalAdmissionFailsClosedOnMalformedRecove
         array[0] = item;
         root["vaults"] = array;
     });
-    const QByteArray before = bytes(path), configuration = bytes(config);
-    { ProbeScope scope(probe);
-      EXPECT_FALSE(mutate(0, {}, BackupTriggerMode::Generational)); }
-    EXPECT_EQ(probe.opens, 0);
-    EXPECT_EQ(bytes(path), before);
+    const auto configuration = bytes(config);
+    ASSERT_TRUE(mutate(0, {}, &identity)) << error.toStdString();
     EXPECT_EQ(bytes(config), configuration);
 }
 
@@ -394,35 +457,34 @@ TEST_F(VaultDirtyTrackingTest, GenerationalNotificationRemainsAfterConfirmedComm
     const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
     probe.commit = CommitFault::Rollback;
     { ProbeScope scope(probe);
-      EXPECT_FALSE(mutate(0, {}, BackupTriggerMode::Generational)); }
+      EXPECT_FALSE(mutate(0)); }
+    EXPECT_GT(probe.opens, 0);
     EXPECT_EQ(notifications, 0);
     probe.commit = CommitFault::None;
-    ASSERT_TRUE(mutate(0, {}, BackupTriggerMode::Generational)) << error.toStdString();
+    ASSERT_TRUE(mutate(0, {})) << error.toStdString();
     EXPECT_EQ(notifications, 1);
 }
 
 class DirtyCrudTest : public VaultDirtyTrackingTest, public ::testing::WithParamInterface<int> {};
-TEST_P(DirtyCrudTest, PersistsIntentBeforeTheFirstSqliteOpenOfEachDirectMutation)
+TEST_P(DirtyCrudTest, HoldsBusinessAccessBeforeFirstSqliteOpenWithoutRegistryWrites)
 {
-    enable();
+    const auto configuration = bytes(config);
     bool observed = false;
     probe.beforeOpen = [&] {
         observed = true;
-        EXPECT_GE(probe.syncs, 1);
-        EXPECT_TRUE(record().backupRequired);
+        VaultOperationGuard reservation; std::string failure;
+        EXPECT_FALSE(reservation.tryReserve(path.toStdString(), failure));
     };
-    {
-        ProbeScope scope(probe);
-        ASSERT_TRUE(mutate(GetParam())) << error.toStdString();
-    }
+    { ProbeScope scope(probe); ASSERT_TRUE(mutate(GetParam())) << error.toStdString(); }
     EXPECT_TRUE(observed);
-    EXPECT_TRUE(record().backupRequired);
+    EXPECT_EQ(probe.syncs, 0);
+    EXPECT_EQ(probe.statusCalls, 0);
+    EXPECT_EQ(bytes(config), configuration);
 }
 INSTANTIATE_TEST_SUITE_P(DirectServices, DirtyCrudTest, ::testing::Values(0, 1, 2));
 
-TEST_F(VaultDirtyTrackingTest, RepeatedCrudDoesNotRewriteAnAlreadyDurableIntent)
+TEST_F(VaultDirtyTrackingTest, RepeatedCrudDoesNotRewriteRetiredConfiguration)
 {
-    enable();
     ASSERT_TRUE(mutate(0));
     const auto before = bytes(config);
     struct stat first {}, last {};
@@ -436,115 +498,53 @@ TEST_F(VaultDirtyTrackingTest, RepeatedCrudDoesNotRewriteAnAlreadyDurableIntent)
     EXPECT_EQ(first.st_mtim.tv_sec, last.st_mtim.tv_sec);
     EXPECT_EQ(first.st_mtim.tv_nsec, last.st_mtim.tv_nsec);
     EXPECT_EQ(bytes(config), before);
-    EXPECT_TRUE(record().backupRequired);
-    EXPECT_EQ(probe.syncs, 4); // Reconfirmation, not rewriting or clearing.
+    EXPECT_EQ(probe.syncs, 0);
+    EXPECT_EQ(probe.statusCalls, 0);
 }
 
-TEST_F(VaultDirtyTrackingTest, DifferentLocalRegistrationsKeepIndependentIntents)
+TEST_F(VaultDirtyTrackingTest, DifferentPhysicalSessionsKeepIndependentCommits)
 {
     const auto other = directory.filePath("other.db");
     makeVault(other);
-    VaultRegistration second;
-    ASSERT_EQ(VaultPreferencesStore().recognizeOrRegister(other, second, error), VaultRecognition::Registered);
-    enable(); enable(second.localId);
+    VaultFileIdentity second;
+    ASSERT_TRUE(VaultPreferencesStore::inspectVault(other, second, error));
+    const auto before = bytes(other), configuration = bytes(config);
+    QStringList commits;
+    const auto connection = QObject::connect(&CredentialService::events(), &CredentialEvents::committed,
+        [&](const QString& file, CredentialMutation, quint64) { commits.push_back(file); });
+    const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
     ASSERT_TRUE(mutate(0));
-    EXPECT_TRUE(record().backupRequired);
-    EXPECT_FALSE(record(second.localId).backupRequired);
-    ASSERT_TRUE(mutate(0, other));
-    EXPECT_TRUE(record(second.localId).backupRequired);
+    EXPECT_EQ(bytes(other), before);
+    EXPECT_FALSE(mutate(0, other));
+    ASSERT_TRUE(mutate(0, other, &second));
+    EXPECT_EQ(commits, (QStringList{path, other}));
+    EXPECT_EQ(bytes(config), configuration);
 }
 
-TEST_F(VaultDirtyTrackingTest, BusyRegistryRefusesAllCrudBeforeSqliteAndAllowsExplicitRetry)
+TEST_F(VaultDirtyTrackingTest, BusyRetiredRegistryDoesNotBlockAuthenticatedCrud)
 {
-    enable();
-    const auto before = bytes(path);
-    const auto configBefore = bytes(config);
+    const auto configuration = bytes(config);
     QLockFile lock(config + ".registry-lock");
     ASSERT_TRUE(lock.tryLock(0));
-    {
-        ProbeScope scope(probe);
-        for (int operation = 0; operation < 3; ++operation) {
-            EXPECT_FALSE(mutate(operation));
-            EXPECT_FALSE(error.isEmpty());
-        }
-    }
-    EXPECT_EQ(probe.opens, 0);
-    EXPECT_EQ(bytes(path), before);
-    EXPECT_EQ(bytes(config), configBefore);
-    lock.unlock();
-    EXPECT_TRUE(mutate(0));
-    EXPECT_TRUE(record().backupRequired);
+    { ProbeScope scope(probe);
+      for (int operation = 0; operation < 3; ++operation) ASSERT_TRUE(mutate(operation)) << error.toStdString(); }
+    EXPECT_GT(probe.opens, 0);
+    EXPECT_EQ(probe.syncs, 0);
+    EXPECT_EQ(probe.statusCalls, 0);
+    EXPECT_EQ(bytes(config), configuration);
+    EXPECT_TRUE(lock.isLocked());
 }
 
-TEST_F(VaultDirtyTrackingTest, FailedDurabilityNeverAllowsSqliteEvenWhenTrueIsAlreadyVisible)
+TEST_F(VaultDirtyTrackingTest, CorruptIniDoesNotBlockCrudOrGetRewritten)
 {
-    enable();
-    const auto before = bytes(path);
-    probe.failSync = true;
-    {
-        ProbeScope scope(probe);
-        EXPECT_FALSE(mutate(0));
-    }
-    EXPECT_GE(probe.syncs, 1);
-    EXPECT_TRUE(record().backupRequired); // Published, but no durability claim.
-    const auto published = bytes(config);
-    {
-        ProbeScope scope(probe);
-        EXPECT_FALSE(mutate(1)); // Already true is not enough after a failed sync.
-    }
-    EXPECT_EQ(probe.opens, 0);
-    EXPECT_EQ(bytes(path), before);
-    EXPECT_EQ(bytes(config), published);
-    probe.failSync = false;
-    { ProbeScope scope(probe); EXPECT_TRUE(mutate(1)); }
-    EXPECT_TRUE(record().backupRequired);
-}
-
-TEST_F(VaultDirtyTrackingTest, ReportedQSettingsSyncErrorRefusesMutationAndPreservesTheSource)
-{
-    enable();
-    const auto before = bytes(path);
-    probe.failStatusAt = 2; // Actual store: pre-write status, then post-sync status.
-    {
-        ProbeScope scope(probe);
-        EXPECT_FALSE(mutate(0));
-    }
-    EXPECT_GE(probe.statusCalls, 2);
-    EXPECT_EQ(probe.opens, 0);
-    EXPECT_EQ(bytes(path), before);
-    EXPECT_FALSE(error.isEmpty());
-    EXPECT_TRUE(mutate(0));
-    EXPECT_TRUE(record().backupRequired);
-}
-
-TEST_F(VaultDirtyTrackingTest, UnconfirmedDirectorySyncAlsoRefusesSqliteUntilExplicitRetry)
-{
-    enable();
-    const auto before = bytes(path);
-    probe.failDirectorySync = true;
-    { ProbeScope scope(probe); EXPECT_FALSE(mutate(0)); }
-    EXPECT_EQ(probe.opens, 0);
-    EXPECT_TRUE(record().backupRequired);
-    EXPECT_EQ(bytes(path), before);
-    EXPECT_TRUE(mutate(0));
-    EXPECT_TRUE(record().backupRequired);
-}
-
-TEST_F(VaultDirtyTrackingTest, CorruptIniIsNotTreatedAsDisabledAndIsNotReset)
-{
-    const auto before = bytes(path);
     const QByteArray corrupt("[broken\nvalue=unparseable\n");
     writeBytes(config, corrupt);
-    {
-        ProbeScope scope(probe);
-        EXPECT_FALSE(mutate(0));
-    }
-    EXPECT_EQ(probe.opens, 0);
-    EXPECT_EQ(bytes(path), before);
+    { ProbeScope scope(probe); ASSERT_TRUE(mutate(0)) << error.toStdString(); }
+    EXPECT_EQ(probe.statusCalls, 0);
     EXPECT_EQ(bytes(config), corrupt);
 }
 
-TEST_F(VaultDirtyTrackingTest, MalformedIntentFailsClosedWithoutResettingPreferences)
+TEST_F(VaultDirtyTrackingTest, MalformedRetiredIntentDoesNotBlockCrudOrGetRewritten)
 {
     rawRegistry([](auto& root) {
         auto array = root["vaults"].toArray();
@@ -552,46 +552,31 @@ TEST_F(VaultDirtyTrackingTest, MalformedIntentFailsClosedWithoutResettingPrefere
         item["backupRequired"] = "not-a-boolean";
         array[0] = item; root["vaults"] = array;
     });
-    const auto before = bytes(path), configuration = bytes(config);
-    { ProbeScope scope(probe); EXPECT_FALSE(mutate(0)); }
-    EXPECT_EQ(probe.opens, 0);
-    EXPECT_EQ(bytes(path), before);
+    const auto configuration = bytes(config);
+    { ProbeScope scope(probe); ASSERT_TRUE(mutate(0)) << error.toStdString(); }
+    EXPECT_EQ(probe.statusCalls, 0);
     EXPECT_EQ(bytes(config), configuration);
 }
 
-TEST_F(VaultDirtyTrackingTest, LegacyRecordWithoutIntentStartsFalseThenPersistsBeforeWriting)
+TEST_F(VaultDirtyTrackingTest, CopyRequiresItsOwnPhysicalSession)
 {
-    enable();
-    rawRegistry([](auto& root) {
-        auto array = root["vaults"].toArray();
-        auto item = array[0].toObject(); item.remove("backupRequired");
-        array[0] = item; root["vaults"] = array;
-    });
-    EXPECT_FALSE(record().backupRequired);
-    ASSERT_TRUE(mutate(0));
-    EXPECT_TRUE(record().backupRequired);
-}
-
-TEST_F(VaultDirtyTrackingTest, CopyDoesNotInheritOriginalPreferencesOrPendingIntent)
-{
-    enable(); ASSERT_TRUE(mutate(0));
     const auto copy = directory.filePath("copy.db");
     ASSERT_TRUE(QFile::copy(path, copy));
-    const auto saved = bytes(config);
-    ASSERT_TRUE(mutate(0, copy)); // Unregistered file gets no implicit authorization.
+    const auto saved = bytes(config), before = bytes(copy), mainBefore = bytes(path);
+    { ProbeScope scope(probe); EXPECT_FALSE(mutate(0, copy)); }
+    EXPECT_EQ(probe.opens, 0);
+    EXPECT_EQ(bytes(copy), before);
+    VaultFileIdentity duplicate;
+    ASSERT_TRUE(VaultPreferencesStore::inspectVault(copy, duplicate, error));
+    EXPECT_NE(duplicate.inode, identity.inode);
+    EXPECT_EQ(duplicate.vaultId, identity.vaultId);
+    ASSERT_TRUE(mutate(0, copy, &duplicate)) << error.toStdString();
+    EXPECT_EQ(bytes(path), mainBefore);
     EXPECT_EQ(bytes(config), saved);
-    VaultRegistration duplicate;
-    ASSERT_EQ(VaultPreferencesStore().recognizeOrRegister(copy, duplicate, error), VaultRecognition::Registered);
-    EXPECT_NE(duplicate.localId, registered.localId);
-    EXPECT_EQ(duplicate.file.vaultId, registered.file.vaultId);
-    EXPECT_FALSE(duplicate.backup.automatic);
-    EXPECT_FALSE(duplicate.backupRequired);
-    EXPECT_TRUE(record().backupRequired);
 }
 
 TEST_F(VaultDirtyTrackingTest, UnexpectedReplacementCannotInheritAuthorizationOrStartSqlite)
 {
-    enable();
     const auto replacement = directory.filePath("replacement.db"); makeVault(replacement);
     ASSERT_TRUE(QFile::rename(path, directory.filePath("old.db")));
     ASSERT_TRUE(QFile::rename(replacement, path));
@@ -602,80 +587,112 @@ TEST_F(VaultDirtyTrackingTest, UnexpectedReplacementCannotInheritAuthorizationOr
     EXPECT_EQ(bytes(config), configuration);
 }
 
-TEST_F(VaultDirtyTrackingTest, MovedRegisteredFileRequiresExplicitReassociation)
+TEST_F(VaultDirtyTrackingTest, MovedFileRequiresFreshPhysicalSession)
 {
-    enable();
     const auto moved = directory.filePath("moved.db");
     ASSERT_TRUE(QFile::rename(path, moved));
     const auto before = bytes(moved);
-    { ProbeScope scope(probe); EXPECT_FALSE(mutate(0, moved)); }
+    { ProbeScope scope(probe); EXPECT_FALSE(mutate(0, moved, &identity)); }
     EXPECT_EQ(probe.opens, 0);
     EXPECT_EQ(bytes(moved), before);
-    EXPECT_FALSE(record().backupRequired);
 }
 
-TEST_F(VaultDirtyTrackingTest, ConfirmedRollbackRetainsIntentAndAllowsNextOperation)
+TEST_F(VaultDirtyTrackingTest, ConfirmedRollbackPreservesConfigurationAndAllowsNextOperation)
 {
-    enable();
+    const auto configuration = bytes(config);
     const auto before = bytes(path);
     probe.commit = CommitFault::Rollback;
     { ProbeScope scope(probe); EXPECT_FALSE(mutate(0)); }
     EXPECT_TRUE(error.contains("ROLLBACK explicite confirmé"));
     EXPECT_EQ(bytes(path), before);
-    EXPECT_TRUE(record().backupRequired);
     EXPECT_TRUE(mutate(0));
     EXPECT_EQ(entryCount(), 2);
+    EXPECT_EQ(bytes(config), configuration);
 }
 
-TEST_F(VaultDirtyTrackingTest, CommitActuallyPersistedButReportedAsErrorKeepsIntentAndUnpublishedId)
+TEST_F(VaultDirtyTrackingTest, CommitActuallyPersistedButReportedAsErrorLeavesUnpublishedId)
 {
-    enable();
+    int notifications = 0;
+    const auto connection = QObject::connect(&CredentialService::events(), &CredentialEvents::committed,
+        [&](const QString&, CredentialMutation, quint64) { ++notifications; });
+    const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
+    const auto configuration = bytes(config);
     auto value = fictitious(); const auto id = value.id; const auto version = value.version;
     std::string failure;
+    CredentialFailure safety = CredentialFailure::None;
     probe.commit = CommitFault::PersistedButError;
     {
         ProbeScope scope(probe);
-        EXPECT_FALSE(CredentialService::add(path.toStdString(), key, value, failure));
+        EXPECT_FALSE(CredentialService::add(path.toStdString(), key, value, failure,
+            BackupTriggerMode::Generational, &identity, &safety));
     }
     EXPECT_TRUE(value.id == id);
     EXPECT_EQ(value.version, version);
     EXPECT_NE(failure.find("résultat persistant non confirmé"), std::string::npos);
-    EXPECT_TRUE(record().backupRequired);
-    EXPECT_EQ(entryCount(), 2); // Injection does not pretend to be a hardware failure.
+    EXPECT_EQ(safety, CredentialFailure::WriteUncertain);
+    ASSERT_NO_FATAL_FAILURE(expectInvalidatedSession());
+    EXPECT_EQ(bytes(config), configuration);
+    EXPECT_EQ(notifications, 0);
+    issueFictitiousKey();
+    ASSERT_TRUE(CredentialService::authenticateAll(path.toStdString(), key, failure)) << failure;
+    ASSERT_TRUE(VaultPreferencesStore::inspectVault(path, identity, error)) << error.toStdString();
+    EXPECT_EQ(entryCount(), 2); // The injected COMMIT really persisted.
+    EXPECT_EQ(bytes(config), configuration);
+    EXPECT_EQ(notifications, 0);
 }
 
-TEST_F(VaultDirtyTrackingTest, ExceptionBeforeSqliteOpenKeepsAlreadyPersistedIntent)
+TEST_F(VaultDirtyTrackingTest, ExceptionBeforeSqliteOpenPreservesFiles)
 {
-    enable();
+    const auto configuration = bytes(config);
     const auto before = bytes(path);
     probe.beforeOpen = [] { throw InjectedException{}; };
     {
         ProbeScope scope(probe);
         EXPECT_THROW(mutate(0), InjectedException);
     }
-    EXPECT_TRUE(record().backupRequired);
     EXPECT_EQ(bytes(path), before);
     EXPECT_TRUE(mutate(0));
+    EXPECT_EQ(bytes(config), configuration);
 }
 
-TEST_F(VaultDirtyTrackingTest, ExceptionWithTransactionActiveKeepsIntentAndRaiiRollsBack)
+TEST_F(VaultDirtyTrackingTest, ExceptionWithTransactionActiveRaiiRollsBack)
 {
-    enable();
+    const auto configuration = bytes(config);
     const auto before = bytes(path);
+    int notifications = 0;
+    const auto connection = QObject::connect(&CredentialService::events(), &CredentialEvents::committed,
+        [&](const QString&, CredentialMutation, quint64) { ++notifications; });
+    const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
+    auto value = fictitious();
+    std::string failure;
+    CredentialFailure safety = CredentialFailure::None;
     probe.commit = CommitFault::Throw;
-    { ProbeScope scope(probe); EXPECT_THROW(mutate(0), InjectedException); }
-    EXPECT_TRUE(record().backupRequired);
+    {
+        ProbeScope scope(probe);
+        EXPECT_THROW(static_cast<void>(CredentialService::add(path.toStdString(), key, value, failure,
+            BackupTriggerMode::Generational, &identity, &safety)), InjectedException);
+    }
+    EXPECT_EQ(safety, CredentialFailure::WriteUncertain);
+    ASSERT_NO_FATAL_FAILURE(expectInvalidatedSession());
     EXPECT_EQ(bytes(path), before);
-    EXPECT_TRUE(mutate(0));
+    EXPECT_EQ(bytes(config), configuration);
+    EXPECT_EQ(notifications, 0);
+    issueFictitiousKey();
+    ASSERT_TRUE(CredentialService::authenticateAll(path.toStdString(), key, failure)) << failure;
+    ASSERT_TRUE(VaultPreferencesStore::inspectVault(path, identity, error)) << error.toStdString();
+    EXPECT_EQ(entryCount(), 1);
+    ASSERT_TRUE(mutate(0)) << error.toStdString();
+    EXPECT_EQ(entryCount(), 2);
+    EXPECT_EQ(notifications, 1);
+    EXPECT_EQ(bytes(config), configuration);
 }
 
-TEST_F(VaultDirtyTrackingTest, ChildExitBetweenDurableIntentAndFirstSqliteOpenPreservesIntent)
+TEST_F(VaultDirtyTrackingTest, ChildExitBeforeFirstSqliteOpenPreservesVaultAndConfiguration)
 {
-    enable();
-    const auto before = bytes(path);
+    const auto before = bytes(path), configuration = bytes(config);
     const pid_t child = ::fork(); ASSERT_GE(child, 0);
     if (child == 0) {
-        probe.beforeOpen = [&] { ::_exit(record().backupRequired ? 41 : 42); };
+        probe.beforeOpen = [] { ::_exit(41); };
         ProbeScope scope(probe);
         (void)mutate(0);
         ::_exit(43);
@@ -683,26 +700,23 @@ TEST_F(VaultDirtyTrackingTest, ChildExitBetweenDurableIntentAndFirstSqliteOpenPr
     int status = 0; ASSERT_EQ(::waitpid(child, &status, 0), child);
     ASSERT_TRUE(WIFEXITED(status)); EXPECT_EQ(WEXITSTATUS(status), 41);
     EXPECT_EQ(bytes(path), before);
-    EXPECT_TRUE(record().backupRequired);
-    VaultRegistration recognized;
-    ASSERT_EQ(VaultPreferencesStore().recognizeOrRegister(path, recognized, error), VaultRecognition::Recognized);
-    EXPECT_TRUE(recognized.backupRequired);
+    EXPECT_EQ(bytes(config), configuration);
+    ASSERT_TRUE(mutate(0)) << error.toStdString();
 }
 
-TEST_F(VaultDirtyTrackingTest, ChildExitAfterCommitRetainsBothWriteAndIntentOnReconstruction)
+TEST_F(VaultDirtyTrackingTest, ChildExitAfterCommitRetainsWriteWithoutPersistentIntent)
 {
-    enable();
+    const auto configuration = bytes(config);
     const pid_t child = ::fork(); ASSERT_GE(child, 0);
     if (child == 0) ::_exit(mutate(0) ? 0 : 44);
     int status = 0; ASSERT_EQ(::waitpid(child, &status, 0), child);
     ASSERT_TRUE(WIFEXITED(status)); EXPECT_EQ(WEXITSTATUS(status), 0);
-    EXPECT_TRUE(record().backupRequired);
     EXPECT_EQ(entryCount(), 2);
+    EXPECT_EQ(bytes(config), configuration);
 }
 
-TEST_F(VaultDirtyTrackingTest, ExclusiveReservationRefusesCrudBeforeRegistryPersistence)
+TEST_F(VaultDirtyTrackingTest, ExclusiveReservationRefusesCrudBeforeSqlite)
 {
-    enable();
     VaultOperationGuard reservation; std::string failure;
     ASSERT_TRUE(reservation.tryReserve(path.toStdString(), failure));
     const auto before = bytes(path), configuration = bytes(config);
@@ -713,12 +727,12 @@ TEST_F(VaultDirtyTrackingTest, ExclusiveReservationRefusesCrudBeforeRegistryPers
     EXPECT_EQ(probe.opens, 0); EXPECT_EQ(probe.syncs, 0);
     EXPECT_EQ(bytes(path), before); EXPECT_EQ(bytes(config), configuration);
     reservation.reset();
-    EXPECT_TRUE(mutate(0)); EXPECT_TRUE(record().backupRequired);
+    EXPECT_TRUE(mutate(0));
 }
 
 TEST_F(VaultDirtyTrackingTest, BusinessGuardSpansSqliteButRegistryLockDoesNot)
 {
-    enable(); bool observed = false;
+    bool observed = false;
     probe.beforeBegin = [&] {
         observed = true;
         VaultOperationGuard reservation; std::string failure;
@@ -730,90 +744,53 @@ TEST_F(VaultDirtyTrackingTest, BusinessGuardSpansSqliteButRegistryLockDoesNot)
     EXPECT_TRUE(observed);
 }
 
-TEST_F(VaultDirtyTrackingTest, ActivationCannotRaceAMutationWhichObservedDisabledBackups)
+TEST_F(VaultDirtyTrackingTest, CrudDoesNotFollowOrModifyConfigurationSymlink)
 {
-    bool observed = false;
-    probe.beforeBegin = [&] {
-        observed = true;
-        QString failure;
-        EXPECT_FALSE(VaultPreferencesStore().updatePreferences(registered.localId,
-            {true, directory.filePath("unused-destination"), 7}, failure));
-        EXPECT_FALSE(failure.isEmpty());
-    };
-    { ProbeScope scope(probe); EXPECT_TRUE(mutate(0)); }
-    EXPECT_TRUE(observed);
-    EXPECT_FALSE(record().backup.automatic);
-    EXPECT_FALSE(record().backupRequired);
-    enable();
-    ASSERT_TRUE(mutate(0));
-    EXPECT_TRUE(record().backupRequired);
-}
-
-TEST_F(VaultDirtyTrackingTest, DisabledBackupsDoNotRequireSyncEvenWithAPreviousPendingIntent)
-{
-    enable(); ASSERT_TRUE(mutate(0));
-    ASSERT_TRUE(VaultPreferencesStore().updatePreferences(registered.localId, {}, error));
-    probe.failSync = true;
-    { ProbeScope scope(probe); EXPECT_TRUE(mutate(1)); }
-    EXPECT_EQ(probe.syncs, 0);
-    EXPECT_TRUE(record().backupRequired);
-}
-
-TEST_F(VaultDirtyTrackingTest, UnsafeConfigurationRefusesCrudWithoutFollowingItsSymlink)
-{
-    enable();
     const auto saved = directory.filePath("saved-config.ini");
     ASSERT_TRUE(QFile::rename(config, saved));
     ASSERT_TRUE(QFile::link(saved, config));
-    const auto before = bytes(path), configuration = bytes(saved);
-    { ProbeScope scope(probe); EXPECT_FALSE(mutate(0)); }
-    EXPECT_EQ(probe.opens, 0);
-    EXPECT_EQ(bytes(path), before);
+    const auto configuration = bytes(saved);
+    { ProbeScope scope(probe); ASSERT_TRUE(mutate(0)) << error.toStdString(); }
+    EXPECT_EQ(probe.statusCalls, 0);
     EXPECT_EQ(bytes(saved), configuration);
+    EXPECT_TRUE(QFileInfo(config).isSymLink());
 }
 
-TEST_F(VaultDirtyTrackingTest, PersistenceFailureDoesNotModifyTheCallersCredential)
+TEST_F(VaultDirtyTrackingTest, MissingSessionDoesNotModifyTheCallersCredential)
 {
-    enable();
-    const auto before = bytes(path);
-    auto value = fictitious(); const auto originalValue = value;
-    probe.failSync = true;
+    const auto before = bytes(path), configuration = bytes(config);
+    auto value = fictitious();
+    const auto originalValue = fictitious();
     std::string failure;
-    {
-        ProbeScope scope(probe);
-        EXPECT_FALSE(CredentialService::add(path.toStdString(), key, value, failure));
-    }
+    { ProbeScope scope(probe);
+      EXPECT_FALSE(CredentialService::add(path.toStdString(), key, value, failure,
+        BackupTriggerMode::Generational, nullptr)); }
     EXPECT_TRUE(value.id == originalValue.id && value.version == originalValue.version
         && value.title == originalValue.title && value.url == originalValue.url
         && value.username == originalValue.username && value.password == originalValue.password
         && value.notes == originalValue.notes);
     EXPECT_EQ(bytes(path), before);
+    EXPECT_EQ(bytes(config), configuration);
     EXPECT_EQ(probe.opens, 0);
 }
 
-TEST_F(VaultDirtyTrackingTest, PreferencesAndQtSettingsPreserveIntentWithoutStoringEntrySecrets)
+TEST_F(VaultDirtyTrackingTest, CrudNeverStoresEntrySecretsInConfiguration)
 {
-    {
-        QSettings settings("PassWall", "PassWall");
-        settings.setValue("security/autoLockMinutes", 15);
-        settings.setValue("unrelated/future", "keep-me");
-        settings.sync();
-    }
-    enable(); ASSERT_TRUE(mutate(0));
-    ASSERT_TRUE(VaultPreferencesStore().updatePreferences(registered.localId, {}, error));
-    EXPECT_TRUE(record().backupRequired); // Disabling is not backup confirmation.
+    { QSettings settings("PassWall", "PassWall");
+      settings.setValue("security/autoLockMinutes", 15);
+      settings.setValue("unrelated/future", "keep-me"); settings.sync(); }
+    const auto before = bytes(config);
     ASSERT_TRUE(mutate(0));
-    EXPECT_TRUE(record().backupRequired);
+    ASSERT_TRUE(mutate(1));
     QSettings settings(config, QSettings::IniFormat);
     EXPECT_EQ(settings.value("security/autoLockMinutes").toInt(), 15);
     EXPECT_EQ(settings.value("unrelated/future").toString(), "keep-me");
     const auto file = bytes(config);
-    EXPECT_FALSE(file.contains(original.password.c_str()));
-    EXPECT_FALSE(file.contains(original.notes.c_str()));
-    EXPECT_FALSE(file.contains(original.username.c_str()));
-    EXPECT_FALSE(file.contains(original.title.c_str()));
-    const auto root = QJsonDocument::fromJson(settings.value("vaultRegistry/data").toByteArray()).object();
-    EXPECT_EQ(root["vaults"].toArray().first().toObject()["backup"].toObject().size(), 3);
+    EXPECT_EQ(file, before);
+    EXPECT_FALSE(file.contains(QByteArray(original.password.data(), static_cast<qsizetype>(original.password.size()))));
+    EXPECT_FALSE(file.contains(QByteArray(original.notes.data(), static_cast<qsizetype>(original.notes.size()))));
+    EXPECT_FALSE(file.contains(QByteArray(original.username.data(), static_cast<qsizetype>(original.username.size()))));
+    EXPECT_FALSE(file.contains(QByteArray(original.title.data(), static_cast<qsizetype>(original.title.size()))));
 }
 }
 

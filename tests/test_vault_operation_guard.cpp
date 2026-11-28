@@ -1,7 +1,9 @@
+#include "secure_model_test_helpers.hpp"
 #include "storage/vault_operation_guard.hpp"
 #include "storage/vault_storage.hpp"
 #include "services/vault_lifecycle_service.hpp"
 #include "services/credential_service.hpp"
+#include "services/vault_preferences_store.hpp"
 #include "posix_test_io.hpp"
 #include <gtest/gtest.h>
 #include <sodium.h>
@@ -153,15 +155,19 @@ TEST_F(VaultOperationGuardTest, DirectCrudAndReadWriteReadsAreRefusedWithoutChan
     credential.title = "Fictitious title";
     credential.username = "Fictitious username";
     credential.password = "Fictitious password";
-    ASSERT_TRUE(CredentialService::add(path, key, credential, error));
-    const auto original = credential;
+    passwall::services::VaultFileIdentity identity;
+    QString identityError;
+    ASSERT_TRUE(passwall::services::VaultPreferencesStore::inspectVault(
+        QString::fromStdString(path), identity, identityError)) << identityError.toStdString();
+    ASSERT_TRUE(CredentialService::add(path, key, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
+    const auto original = passwall::test::clone(credential);
     const auto before = contents();
     VaultOperationGuard reservation;
     ASSERT_TRUE(reservation.tryReserve(path, error));
-    EXPECT_FALSE(CredentialService::add(path, key, credential, error));
+    EXPECT_FALSE(CredentialService::add(path, key, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
     EXPECT_TRUE(credential.id == original.id);
-    EXPECT_FALSE(CredentialService::update(path, key, credential, error));
-    EXPECT_FALSE(CredentialService::remove(path, key, credential.id, error));
+    EXPECT_FALSE(CredentialService::update(path, key, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
+    EXPECT_FALSE(CredentialService::remove(path, key, credential.id, error, passwall::services::BackupTriggerMode::Generational, &identity));
     std::vector<passwall::models::CredentialSummary> summaries;
     EXPECT_FALSE(CredentialService::listSummaries(path, key, summaries, error));
     EXPECT_TRUE(summaries.empty());
@@ -173,7 +179,7 @@ TEST_F(VaultOperationGuardTest, DirectCrudAndReadWriteReadsAreRefusedWithoutChan
     EXPECT_TRUE(output.empty());
     EXPECT_EQ(contents(), before);
     reservation.reset();
-    EXPECT_TRUE(CredentialService::remove(path, key, credential.id, error));
+    EXPECT_TRUE(CredentialService::remove(path, key, credential.id, error, passwall::services::BackupTriggerMode::Generational, &identity));
 }
 TEST_F(VaultOperationGuardTest, DotAliasesCannotBypassAndSymbolicAliasesAreRefused)
 {

@@ -21,13 +21,7 @@ void wipeString(std::string& value) noexcept
 
 void wipeCredential(models::Credential& credential) noexcept
 {
-    wipeString(credential.title);
-    wipeString(credential.url);
-    wipeString(credential.username);
-    wipeString(credential.password);
-    wipeString(credential.notes);
-    sodium_memzero(credential.id.data(), credential.id.size());
-    credential.version = 0;
+    credential.clear();
 }
 
 } // namespace detail
@@ -100,14 +94,17 @@ void CredentialEditorContext::clearDialogFields()
     const auto clearField = [](const auto& field) {
         if (!field.isNull()) {
             const QSignalBlocker blocker(field.data());
-            field->clear();
+            field->setText(QString{});
         }
     };
     clearField(title_);
     clearField(url_);
     clearField(username_);
     clearField(password_);
-    clearField(notes_);
+    if (!notes_.isNull()) {
+        const QSignalBlocker blocker(notes_.data());
+        notes_->clear();
+    }
 }
 
 bool CredentialEditorContext::isInvalidated() const noexcept

@@ -3,10 +3,9 @@
 namespace passwall::services {
 
 // Immutable process-component policy selected by the owner at construction or
-// call admission. Production currently selects Historical exclusively.
+// call admission. Only the generational policy is supported.
 enum class BackupTriggerMode {
-    Historical,
-    Generational
+    Generational = 1
 };
 
 } // namespace passwall::services

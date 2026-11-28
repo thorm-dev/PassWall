@@ -1,6 +1,8 @@
+#include "secure_model_test_helpers.hpp"
 
 #include "native/native_bridge_server.hpp"
 #include "native/native_message_limits.hpp"
+#include "native/native_deadline.hpp"
 #include "native/native_request_processor.hpp"
 
 #include <QCoreApplication>
@@ -76,33 +78,19 @@ void processEventsFor(int durationMs)
     }
 }
 
-QByteArray makeFrame(const QJsonObject& object)
+QByteArray makeHeader(quint32 length,
+    passwall::native::Deadline deadline = passwall::native::deadlineAfter(passwall::native::ExchangeTimeoutMs))
 {
-    const QByteArray payload =
-        QJsonDocument(object).toJson(QJsonDocument::Compact);
-
-    const quint32 length =
-        qToLittleEndian(static_cast<quint32>(payload.size()));
-
-    QByteArray frame;
-    frame.append(
-        reinterpret_cast<const char*>(&length),
-        sizeof(length));
-    frame.append(payload);
-
-    return frame;
+    unsigned char header[passwall::native::NativeRequestHeaderBytes];
+    passwall::native::encodeLe(header, length, 4);
+    passwall::native::encodeLe(header + 4, deadline, 8);
+    return QByteArray(reinterpret_cast<const char*>(header), sizeof(header));
 }
-
-QByteArray makeHeader(quint32 length)
+QByteArray makeFrame(const QJsonObject& object,
+    passwall::native::Deadline deadline = passwall::native::deadlineAfter(passwall::native::ExchangeTimeoutMs))
 {
-    const quint32 littleEndianLength = qToLittleEndian(length);
-
-    QByteArray header;
-    header.append(
-        reinterpret_cast<const char*>(&littleEndianLength),
-        sizeof(littleEndianLength));
-
-    return header;
+    const auto payload = QJsonDocument(object).toJson(QJsonDocument::Compact);
+    return makeHeader(static_cast<quint32>(payload.size()), deadline) + payload;
 }
 
 Credential makeCredential()
@@ -149,16 +137,33 @@ public:
         return lease.unlocked && unlocked && lease.generation == generation;
     }
 
-    VaultAccessResult copySummaries(
-        const VaultLease& lease,
-        std::vector<CredentialSummary>& output) override
+    VaultAccessResult visitSummaries(
+        const VaultLease& lease, const SummaryVisitor& visitor) override
     {
-        output.clear();
         if (!isLeaseCurrent(lease)) {
             return VaultAccessResult::SessionChanged;
         }
-        output = summaries;
+        for (const auto& summary : summaries) {
+            if (!visitor({summary.id, summary.version, summary.title, summary.url, summary.username}))
+                return VaultAccessResult::Failed;
+        }
         return VaultAccessResult::Success;
+    }
+
+    VaultAccessResult loadCredentialIf(const VaultLease& lease,
+        const passwall::models::EntryId& id, const SummaryVisitor& predicate,
+        Credential& output) override
+    {
+        output.clear();
+        bool admitted = false;
+        const auto result = visitSummaries(lease, [&](const auto& summary) {
+            if (summary.id == id) admitted = predicate(summary);
+            return true;
+        });
+        if (result != VaultAccessResult::Success) return result;
+        if (!isLeaseCurrent(lease)) return VaultAccessResult::SessionChanged;
+        if (!admitted) return VaultAccessResult::NotFound;
+        return loadCredential(lease, id, output);
     }
 
     VaultAccessResult loadCredential(
@@ -174,7 +179,7 @@ public:
             return VaultAccessResult::NotFound;
         }
 
-        output = credential;
+        output = passwall::test::clone(credential);
         if (invalidateDuringLoad) {
             ++generation;
         }
@@ -185,7 +190,7 @@ public:
     mutable std::uint64_t generation = 1;
     bool invalidateDuringLoad = false;
     Credential credential = makeCredential();
-    std::vector<CredentialSummary> summaries = {makeSummary(credential)};
+    std::vector<CredentialSummary> summaries = passwall::test::summaries(makeSummary(credential));
 };
 
 void installProcessorHandler(
@@ -193,7 +198,7 @@ void installProcessorHandler(
     BridgeTestVault& vault)
 {
     server.invalidateSession(vault.generation);
-    server.setRequestHandler([&vault](const QJsonObject& request) {
+    server.setRequestHandler([&vault](const passwall::native::NativeRequest& request) {
         NativeRequestProcessor processor(vault);
         return processor.handle(request);
     });
@@ -231,7 +236,7 @@ bool readResponse(
     if (!waitUntil(
             [&socket, length]() {
                 return socket.bytesAvailable()
-                    >= static_cast<qint64>(length);
+                    >= static_cast<qint64>(length) + 1;
             },
             timeoutMs)) {
         return false;
@@ -239,7 +244,9 @@ bool readResponse(
 
     const QByteArray payload = socket.read(length);
 
-    if (payload.size() != static_cast<qsizetype>(length)) {
+    const auto complete = socket.read(1);
+    if (payload.size() != static_cast<qsizetype>(length) || complete.size() != 1
+        || static_cast<unsigned char>(complete.at(0)) != passwall::native::NativeResponseComplete) {
         return false;
     }
 
@@ -374,7 +381,7 @@ TEST_F(NativeBridgeServerTest, DestroysWithPendingResponseState)
 {
     BridgeTestVault vault;
     vault.credential.password.assign(180 * 1024, 'x');
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     installProcessorHandler(*server_, vault);
 
     bool payloadSegmentAccepted = false;
@@ -408,7 +415,7 @@ TEST_F(NativeBridgeServerTest, DestroysWithPendingResponseState)
 }
 
 TEST_F(NativeBridgeServerTest,
-       DestroysAfterADeferredContinuationMayHaveBeenQueued)
+       DestroysAfterRejectedPipelinedRequests)
 {
     QLocalSocket socket;
     ASSERT_TRUE(connectClient(socket));
@@ -418,8 +425,8 @@ TEST_F(NativeBridgeServerTest,
     ASSERT_EQ(socket.write(requests), static_cast<qint64>(requests.size()));
     socket.flush();
 
-    QJsonObject firstResponse;
-    ASSERT_TRUE(readResponse(socket, firstResponse));
+    ASSERT_TRUE(waitUntil([&] { return socket.state() == QLocalSocket::UnconnectedState; }, 1500));
+    EXPECT_TRUE(socket.readAll().isEmpty());
 
     QMetaObject::invokeMethod(
         &ensureQtApplication(),
@@ -598,44 +605,41 @@ TEST_F(NativeBridgeServerTest, ReturnsLockedResponseWithoutSecretAfterLeaseInval
     EXPECT_FALSE(response.contains("password"));
 }
 
-TEST_F(NativeBridgeServerTest, KeepsTwoProcessorResponsesFramedAndOrdered)
+TEST_F(NativeBridgeServerTest, RejectsPipelinedProcessorRequestsWithoutPartialResults)
 {
     BridgeTestVault vault;
     installProcessorHandler(*server_, vault);
-
     QLocalSocket socket;
     ASSERT_TRUE(connectClient(socket));
-
-    QByteArray requests = makeFrame({
-        {"type", "search_credentials"},
-        {"url", "https://example.com/account"}
-    });
-    requests.append(makeFrame({
-        {"type", "get_credential"},
-        {"url", "https://example.com/login"},
-        {"id", entryIdText(vault.credential.id)}
-    }));
-    ASSERT_EQ(socket.write(requests), static_cast<qint64>(requests.size()));
+    QByteArray requests = makeFrame({{"type", "search_credentials"}, {"url", "https://example.com/account"}});
+    requests.append(makeFrame({{"type", "get_credential"}, {"url", "https://example.com/login"}, {"id", entryIdText(vault.credential.id)}}));
+    ASSERT_EQ(socket.write(requests), qint64(requests.size()));
     socket.flush();
-
-    QJsonObject firstResponse;
-    QJsonObject secondResponse;
-    ASSERT_TRUE(readResponse(socket, firstResponse));
-    ASSERT_TRUE(readResponse(socket, secondResponse));
-
-    EXPECT_EQ(firstResponse.value("type").toString(),
-              QStringLiteral("credential_matches"));
-    EXPECT_EQ(secondResponse.value("type").toString(),
-              QStringLiteral("credential_selected"));
-    EXPECT_EQ(secondResponse.value("password").toString(),
-              QStringLiteral("bridge-secret"));
+    ASSERT_TRUE(waitUntil([&] { return socket.state() == QLocalSocket::UnconnectedState; }, 1500));
+    EXPECT_TRUE(socket.readAll().isEmpty());
+    // The following independent requests retain framing and do not inherit
+    // any bytes/authority from the rejected pipeline.
+    QLocalSocket search;
+    ASSERT_TRUE(connectClient(search));
+    search.write(makeFrame({{"type", "search_credentials"}, {"url", "https://example.com/account"}})); search.flush();
+    QJsonObject first;
+    ASSERT_TRUE(readResponse(search, first));
+    EXPECT_EQ(first["type"].toString(), QStringLiteral("credential_matches"));
+    EXPECT_FALSE(first.contains("password"));
+    QLocalSocket get;
+    ASSERT_TRUE(connectClient(get));
+    get.write(makeFrame({{"type", "get_credential"}, {"url", "https://example.com/login"}, {"id", entryIdText(vault.credential.id)}})); get.flush();
+    QJsonObject second;
+    ASSERT_TRUE(readResponse(get, second));
+    EXPECT_EQ(second["type"].toString(), QStringLiteral("credential_selected"));
+    EXPECT_EQ(second["password"].toString(), QStringLiteral("bridge-secret"));
 }
 
 TEST_F(NativeBridgeServerTest, StreamsLargeProcessorPayloadInMultipleChunks)
 {
     BridgeTestVault vault;
     vault.credential.password.assign(180 * 1024, 'x');
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     installProcessorHandler(*server_, vault);
 
     QLocalSocket socket;
@@ -681,7 +685,7 @@ TEST_F(NativeBridgeServerTest,
 {
     BridgeTestVault vault;
     vault.credential.password.assign(180 * 1024, 'x');
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     installProcessorHandler(*server_, vault);
 
     std::size_t acceptedPayloadSegments = 0;
@@ -751,7 +755,7 @@ TEST_F(NativeBridgeServerTest,
 {
     BridgeTestVault vault;
     vault.credential.password.assign(180 * 1024, 'x');
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     installProcessorHandler(*server_, vault);
 
     bool invalidatedFirstSession = false;
@@ -804,7 +808,7 @@ TEST_F(NativeBridgeServerTest,
 }
 
 TEST_F(NativeBridgeServerTest,
-       DeferredContinuationDoesNotReuseDestroyedConnectionState)
+       DeferredDisconnectionDoesNotReuseDestroyedConnectionState)
 {
     BridgeTestVault vault;
     installProcessorHandler(*server_, vault);
@@ -831,11 +835,6 @@ TEST_F(NativeBridgeServerTest,
         {"url", "https://example.com/login"},
         {"id", entryIdText(vault.credential.id)}
     });
-    requests.append(makeFrame({
-        {"type", "get_credential"},
-        {"url", "https://example.com/login"},
-        {"id", entryIdText(vault.credential.id)}
-    }));
     ASSERT_EQ(socket.write(requests), static_cast<qint64>(requests.size()));
     socket.flush();
 
@@ -851,7 +850,7 @@ TEST_F(NativeBridgeServerTest, DisconnectionDuringProcessorTransmissionIsHandled
 {
     BridgeTestVault vault;
     vault.credential.password.assign(180 * 1024, 'x');
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     installProcessorHandler(*server_, vault);
 
     QLocalSocket socket;
@@ -869,56 +868,91 @@ TEST_F(NativeBridgeServerTest, DisconnectionDuringProcessorTransmissionIsHandled
     EXPECT_EQ(socket.state(), QLocalSocket::UnconnectedState);
 }
 
-TEST_F(NativeBridgeServerTest, KeepsClientResponsesIndependent)
+TEST_F(NativeBridgeServerTest, RejectsSecondClientAndKeepsAdmittedResponseIndependent)
 {
-    QLocalSocket firstClient;
-    QLocalSocket secondClient;
+    QLocalSocket first, second;
+    ASSERT_TRUE(connectClient(first));
+    // Force admission before the competing connection; the first has not
+    // finished its request and owns the only active slot.
+    const auto frame = makeFrame({{"type", "ping"}});
+    ASSERT_EQ(first.write(frame.left(2)), 2); first.flush();
+    processEventsFor(50);
+    ASSERT_TRUE(connectClient(second));
+    ASSERT_TRUE(waitUntil([&] { return second.state() == QLocalSocket::UnconnectedState; }, 1500));
+    ASSERT_EQ(first.write(frame.mid(2)), qint64(frame.size() - 2)); first.flush();
+    QJsonObject response;
+    ASSERT_TRUE(readResponse(first, response));
+    EXPECT_TRUE(response["ok"].toBool());
+    EXPECT_EQ(response["receivedType"].toString(), QStringLiteral("ping"));
 
-    ASSERT_TRUE(connectClient(firstClient));
-    ASSERT_TRUE(connectClient(secondClient));
+    QLocalSocket next;
+    ASSERT_TRUE(connectClient(next));
+    const QByteArray invalid = makeHeader(1) + "{";
+    ASSERT_EQ(next.write(invalid), qint64(invalid.size())); next.flush();
+    QJsonObject error;
+    ASSERT_TRUE(readResponse(next, error));
+    EXPECT_FALSE(error["ok"].toBool());
+    EXPECT_EQ(error["error"].toString(), QStringLiteral("Message JSON invalide"));
+}
 
-    // Le premier client envoie une requête ping valide.
-    const QByteArray pingFrame = makeFrame({
-        {"type", "ping"}
+TEST_F(NativeBridgeServerTest, RejectsExpiredOrTooDistantGlobalDeadline)
+{
+    for (const auto deadline : {passwall::native::Deadline{1}, passwall::native::deadlineAfter(120000)}) {
+        QLocalSocket socket;
+        ASSERT_TRUE(connectClient(socket));
+        socket.write(makeFrame({{"type", "ping"}}, deadline)); socket.flush();
+        ASSERT_TRUE(waitUntil([&] { return socket.state() == QLocalSocket::UnconnectedState; }, 1500));
+        EXPECT_TRUE(socket.readAll().isEmpty());
+    }
+}
+
+TEST_F(NativeBridgeServerTest, NoPublicationAfterDeadlineExpiresDuringHandler)
+{
+    BridgeTestVault vault;
+    server_->invalidateSession(vault.generation);
+    server_->setRequestHandler([&](const passwall::native::NativeRequest& request) {
+        NativeRequestProcessor processor(vault);
+        auto response = processor.handle(request);
+        QThread::msleep(250);
+        return response;
     });
+    QLocalSocket socket;
+    ASSERT_TRUE(connectClient(socket));
+    socket.write(makeFrame({{"type", "get_credential"}, {"url", "https://example.com"}, {"id", entryIdText(vault.credential.id)}}, passwall::native::deadlineAfter(150)));
+    socket.flush();
+    ASSERT_TRUE(waitUntil([&] { return socket.state() == QLocalSocket::UnconnectedState; }, 1500));
+    EXPECT_TRUE(socket.readAll().isEmpty());
+}
 
-    ASSERT_EQ(
-        firstClient.write(pingFrame),
-        static_cast<qint64>(pingFrame.size()));
-    firstClient.flush();
+TEST_F(NativeBridgeServerTest, InvalidationAfterLastPayloadSegmentWithholdsCompletion)
+{
+    BridgeTestVault vault;
+    installProcessorHandler(*server_, vault);
+    bool accepted = false;
+    server_->setPayloadSegmentAcceptedHandlerForTesting([&](std::uint64_t, std::size_t) {
+        accepted = true;
+        server_->invalidateSession(++vault.generation);
+    });
+    QLocalSocket socket;
+    ASSERT_TRUE(connectClient(socket));
+    socket.write(makeFrame({{"type", "get_credential"}, {"url", "https://example.com"}, {"id", entryIdText(vault.credential.id)}})); socket.flush();
+    ASSERT_TRUE(waitUntil([&] { return socket.state() == QLocalSocket::UnconnectedState; }, 1500));
+    EXPECT_TRUE(accepted);
+    QJsonObject response;
+    EXPECT_FALSE(readResponse(socket, response, 100));
+    EXPECT_FALSE(response.contains("password"));
+}
 
-    // Le second client envoie une trame dont le JSON est invalide.
-    const QByteArray invalidPayload = "{";
-    const quint32 length =
-        qToLittleEndian(
-            static_cast<quint32>(invalidPayload.size()));
-
-    QByteArray invalidFrame;
-    invalidFrame.append(
-        reinterpret_cast<const char*>(&length),
-        sizeof(length));
-    invalidFrame.append(invalidPayload);
-
-    ASSERT_EQ(
-        secondClient.write(invalidFrame),
-        static_cast<qint64>(invalidFrame.size()));
-    secondClient.flush();
-
-    QJsonObject firstResponse;
-    QJsonObject secondResponse;
-
-    ASSERT_TRUE(readResponse(firstClient, firstResponse));
-    ASSERT_TRUE(readResponse(secondClient, secondResponse));
-
-    EXPECT_TRUE(firstResponse.value("ok").toBool());
-    EXPECT_EQ(
-        firstResponse.value("receivedType").toString(),
-        QStringLiteral("ping"));
-
-    EXPECT_FALSE(secondResponse.value("ok").toBool());
-    EXPECT_EQ(
-        secondResponse.value("error").toString(),
-        QStringLiteral("Message JSON invalide"));
+TEST_F(NativeBridgeServerTest, FragmentProgressDoesNotRenewReceiveDeadline)
+{
+    QLocalSocket socket;
+    ASSERT_TRUE(connectClient(socket));
+    auto frame = makeFrame({{"type", "ping"}});
+    ASSERT_EQ(socket.write(frame.left(1)), 1); socket.flush();
+    processEventsFor(3000);
+    ASSERT_EQ(socket.write(frame.mid(1, 1)), 1); socket.flush();
+    EXPECT_TRUE(waitUntil([&] { return socket.state() == QLocalSocket::UnconnectedState; }, 3000));
+    EXPECT_TRUE(socket.readAll().isEmpty());
 }
 
 

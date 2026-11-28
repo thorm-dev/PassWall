@@ -3,10 +3,9 @@
 #include "core/site_matcher.hpp"
 #include "native/entry_id_parser.hpp"
 #include "native/native_message_limits.hpp"
+#include "models/credential.hpp"
 
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonValue>
+#include <QScopeGuard>
 
 #include <sodium.h>
 
@@ -27,7 +26,8 @@ public:
     static NativeRequestResponse fromPayload(
         core::SecureBuffer&& payload,
         bool requestVaultActivation,
-        std::uint64_t sessionGeneration = 0) noexcept;
+        std::uint64_t sessionGeneration = 0,
+        std::size_t payloadSize = 0) noexcept;
 };
 
 } // namespace detail
@@ -37,23 +37,9 @@ namespace {
 static_assert(
     NativeMessageFrameHeaderBytes == sizeof(std::uint32_t));
 
-void wipeString(std::string& value) noexcept
-{
-    if (!value.empty()) {
-        sodium_memzero(value.data(), value.size());
-    }
-    value.clear();
-}
-
 void wipeCredential(models::Credential& credential) noexcept
 {
-    wipeString(credential.title);
-    wipeString(credential.url);
-    wipeString(credential.username);
-    wipeString(credential.password);
-    wipeString(credential.notes);
-    sodium_memzero(credential.id.data(), credential.id.size());
-    credential.version = 0;
+    credential.clear();
 }
 
 class CredentialWiper final {
@@ -75,132 +61,6 @@ private:
     models::Credential& credential_;
 };
 
-void wipeSummary(models::CredentialSummary& summary) noexcept
-{
-    wipeString(summary.title);
-    wipeString(summary.url);
-    wipeString(summary.username);
-    sodium_memzero(summary.id.data(), summary.id.size());
-    summary.version = 0;
-}
-
-class SummaryVectorWiper final {
-public:
-    explicit SummaryVectorWiper(
-        std::vector<models::CredentialSummary>& summaries) noexcept
-        : summaries_(summaries)
-    {
-    }
-
-    ~SummaryVectorWiper()
-    {
-        for (auto& summary : summaries_) {
-            wipeSummary(summary);
-        }
-        summaries_.clear();
-    }
-
-    SummaryVectorWiper(const SummaryVectorWiper&) = delete;
-    SummaryVectorWiper& operator=(const SummaryVectorWiper&) = delete;
-
-private:
-    std::vector<models::CredentialSummary>& summaries_;
-};
-
-bool isValidUtf8(const std::string& value) noexcept
-{
-    const auto* bytes = reinterpret_cast<const unsigned char*>(value.data());
-    const std::size_t size = value.size();
-
-    for (std::size_t index = 0; index < size;) {
-        const unsigned char first = bytes[index];
-
-        if (first <= 0x7f) {
-            ++index;
-            continue;
-        }
-
-        const auto continuationAt =
-            [&bytes, size, index](std::size_t offset) noexcept {
-                return index + offset < size &&
-                    bytes[index + offset] >= 0x80 &&
-                    bytes[index + offset] <= 0xbf;
-            };
-
-        if (first >= 0xc2 && first <= 0xdf) {
-            if (!continuationAt(1)) {
-                return false;
-            }
-            index += 2;
-            continue;
-        }
-
-        if (first == 0xe0) {
-            if (index + 2 >= size ||
-                bytes[index + 1] < 0xa0 || bytes[index + 1] > 0xbf ||
-                !continuationAt(2)) {
-                return false;
-            }
-            index += 3;
-            continue;
-        }
-
-        if ((first >= 0xe1 && first <= 0xec) ||
-            (first >= 0xee && first <= 0xef)) {
-            if (!continuationAt(1) || !continuationAt(2)) {
-                return false;
-            }
-            index += 3;
-            continue;
-        }
-
-        // U+D800 à U+DFFF ne sont pas des points de code Unicode valides.
-        if (first == 0xed) {
-            if (index + 2 >= size ||
-                bytes[index + 1] < 0x80 || bytes[index + 1] > 0x9f ||
-                !continuationAt(2)) {
-                return false;
-            }
-            index += 3;
-            continue;
-        }
-
-        if (first == 0xf0) {
-            if (index + 3 >= size ||
-                bytes[index + 1] < 0x90 || bytes[index + 1] > 0xbf ||
-                !continuationAt(2) || !continuationAt(3)) {
-                return false;
-            }
-            index += 4;
-            continue;
-        }
-
-        if (first >= 0xf1 && first <= 0xf3) {
-            if (!continuationAt(1) || !continuationAt(2) ||
-                !continuationAt(3)) {
-                return false;
-            }
-            index += 4;
-            continue;
-        }
-
-        // U+10FFFF est la limite supérieure autorisée.
-        if (first == 0xf4) {
-            if (index + 3 >= size ||
-                bytes[index + 1] < 0x80 || bytes[index + 1] > 0x8f ||
-                !continuationAt(2) || !continuationAt(3)) {
-                return false;
-            }
-            index += 4;
-            continue;
-        }
-
-        return false;
-    }
-
-    return true;
-}
-
 bool addSize(std::size_t& total, std::size_t additional) noexcept
 {
     if (total > std::numeric_limits<std::size_t>::max() - additional) {
@@ -211,7 +71,7 @@ bool addSize(std::size_t& total, std::size_t additional) noexcept
 }
 
 bool escapedJsonStringSize(
-    const std::string& value,
+    std::string_view value,
     std::size_t& size) noexcept
 {
     size = 2;
@@ -252,36 +112,23 @@ void appendBytes(
     output += value.size();
 }
 
-bool copyToSecureBuffer(
-    std::span<const unsigned char> bytes,
-    core::SecureBuffer& output) noexcept
-{
-    if (bytes.empty() || bytes.size() > NativeMessageMaxPayloadBytes) {
-        return false;
-    }
-
-    try {
-        core::SecureBuffer candidate(bytes.size());
-        std::memcpy(candidate.data(), bytes.data(), bytes.size());
-        output = std::move(candidate);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 NativeRequestResponse responseFromBytes(
     std::span<const unsigned char> bytes,
     bool requestVaultActivation = false,
     std::uint64_t sessionGeneration = 0) noexcept
 {
-    core::SecureBuffer payload(0);
-    if (!copyToSecureBuffer(bytes, payload)) {
+    if (bytes.empty() || bytes.size() > NativeMessageMaxPayloadBytes)
+        return NativeRequestResponse(requestVaultActivation);
+    try {
+        core::SecureBuffer payload(bytes.size());
+        std::memcpy(payload.data(), bytes.data(), bytes.size());
+        return detail::NativeRequestResponseBuilder::fromPayload(
+            std::move(payload), requestVaultActivation, sessionGeneration);
+    } catch (const core::MemoryProtectionError&) {
+        return NativeRequestResponse(requestVaultActivation, true);
+    } catch (...) {
         return NativeRequestResponse(requestVaultActivation);
     }
-
-    return detail::NativeRequestResponseBuilder::fromPayload(
-        std::move(payload), requestVaultActivation, sessionGeneration);
 }
 
 NativeRequestResponse errorResponse(
@@ -309,6 +156,8 @@ NativeRequestResponse errorResponse(
 
         return detail::NativeRequestResponseBuilder::fromPayload(
             std::move(payload), requestVaultActivation, sessionGeneration);
+    } catch (const core::MemoryProtectionError&) {
+        return NativeRequestResponse(requestVaultActivation, true);
     } catch (...) {
         return NativeRequestResponse(requestVaultActivation);
     }
@@ -333,7 +182,7 @@ NativeRequestResponse lockedResponse(
 // validées sont conservées. La taille exacte a été réservée avant cet appel.
 void appendJsonString(
     unsigned char*& output,
-    const std::string& value) noexcept
+    std::string_view value) noexcept
 {
     static constexpr char hex[] = "0123456789abcdef";
 
@@ -391,12 +240,14 @@ NativeRequestResponse accessFailureResponse(
             !vaultAccess.acquireLease().unlocked, sessionGeneration);
     }
 
-    return errorResponse("vault_access_failed", false, sessionGeneration);
+    return errorResponse(result == VaultAccessResult::MemoryProtectionFailed
+        ? "memory_protection_failed" : "vault_access_failed", false, sessionGeneration);
 }
 
 enum class SecretResponseBuildResult {
     Success,
     TooLarge,
+    ProtectionFailed,
     Failed
 };
 
@@ -407,6 +258,11 @@ SecretResponseBuildResult buildSecretResponse(
     static constexpr std::string_view Prefix =
         "{\"ok\":true,\"type\":\"credential_selected\",\"username\":";
     static constexpr std::string_view PasswordSeparator = ",\"password\":";
+    // Worst case for a Unicode scalar in JSON is a 6-byte escape, larger
+    // than a 4-byte raw UTF-8 scalar. The transport guard remains independent.
+    static_assert(Prefix.size() + PasswordSeparator.size() + 5
+        + 6 * (models::credential_limits::Username + models::credential_limits::Password)
+        < NativeMessageMaxPayloadBytes);
 
     std::size_t usernameSize = 0;
     std::size_t passwordSize = 0;
@@ -442,6 +298,8 @@ SecretResponseBuildResult buildSecretResponse(
         }
 
         payload = std::move(candidate);
+    } catch (const core::MemoryProtectionError&) {
+        return SecretResponseBuildResult::ProtectionFailed;
     } catch (...) {
         return SecretResponseBuildResult::Failed;
     }
@@ -451,157 +309,134 @@ SecretResponseBuildResult buildSecretResponse(
 
 NativeRequestResponse handleRequest(
     NativeVaultAccess& vaultAccess,
-    const QJsonObject& request)
+    const NativeRequest& request)
 {
-    const QString type = request.value("type").toString();
-    if (type != QStringLiteral("search_credentials") &&
-        type != QStringLiteral("get_credential")) {
+    if (!request.current()) return NativeRequestResponse{};
+    if (request.error()) return errorResponse(request.error());
+    const auto type = request.type();
+    if (type != RequestType::Search && type != RequestType::Get)
         return errorResponse("unsupported_request");
-    }
 
     const VaultLease lease = vaultAccess.acquireLease();
-    if (!lease.unlocked) {
-        return lockedResponse(true);
-    }
+    if (!lease.unlocked) return lockedResponse(true);
 
     try {
-    const QString requestedUrl = request.value("url").toString();
-    if (!core::SiteMatcher::isValidHttpUrl(requestedUrl)) {
-        return errorResponse("invalid_url", false, lease.generation);
+    auto& scratch = request.responseScratch();
+    const auto wipeScratch = qScopeGuard([&]() noexcept { scratch = core::SecureBuffer(0); });
+    QString requestedUrl;
+    const auto wipeUrl = qScopeGuard([&]() noexcept {
+        if (requestedUrl.isDetached() && !requestedUrl.isEmpty())
+            sodium_memzero(requestedUrl.data(), std::size_t(requestedUrl.size()) * sizeof(QChar));
+        requestedUrl.clear();
+    });
+    models::EntryId entryId{};
+    bool idValid = false;
+    {
+        auto access = request.readAccess();
+        if (!access) return errorResponse("memory_protection_failed", false, lease.generation);
+        const auto url = request.url(access.bytes());
+        requestedUrl = QString::fromUtf8(url.data(), static_cast<qsizetype>(url.size()));
+        if (type == RequestType::Get)
+            idValid = parseCanonicalEntryId(request.id(access.bytes()), entryId);
+        if (!access.finish()) return errorResponse("memory_protection_failed", false, lease.generation);
     }
+    core::SiteMatcher::Origin origin(requestedUrl);
+    if (requestedUrl.isDetached() && !requestedUrl.isEmpty())
+        sodium_memzero(requestedUrl.data(), std::size_t(requestedUrl.size()) * sizeof(QChar));
+    requestedUrl.clear();
+    if (!origin.valid()) return errorResponse("invalid_url", false, lease.generation);
+    if (!request.current()) return NativeRequestResponse{};
 
     if (!vaultAccess.isLeaseCurrent(lease)) {
         return lockedResponse(
             !vaultAccess.acquireLease().unlocked, lease.generation);
     }
 
-    if (type == QStringLiteral("search_credentials")) {
-        std::vector<models::CredentialSummary> summaries;
-        SummaryVectorWiper summariesWiper(summaries);
-
-        const VaultAccessResult result =
-            vaultAccess.copySummaries(lease, summaries);
+    if (type == RequestType::Search) {
+        static constexpr std::string_view Prefix = "{\"ok\":true,\"type\":\"credential_matches\",\"credentials\":[";
+        static constexpr std::string_view IdPrefix = "{\"id\":\"";
+        static constexpr std::string_view TitlePrefix = "\",\"title\":";
+        static constexpr std::string_view UsernamePrefix = ",\"username\":";
+        static constexpr char Hex[] = "0123456789abcdef";
+        // Bounded scratch, one pass over the vault, no ordinary JSON copies.
+        scratch = core::SecureBuffer(NativeMessageMaxPayloadBytes);
+        auto* initial = scratch.data();
+        appendBytes(initial, Prefix);
+        std::size_t used = Prefix.size();
+        if (!scratch.seal()) return errorResponse("memory_protection_failed", false, lease.generation);
+        bool firstMatch = true;
+        const char* scanError = nullptr;
+        const auto result = vaultAccess.visitSummaries(lease,
+            [&](const models::CredentialSummaryView& summary) {
+            if (!request.current() || scratch.empty()) return false;
+            if (!models::credential_limits::validUtf8(summary.url)) {
+                scanError = "vault_access_failed"; return false;
+            }
+            if (!origin.matches(summary.url)) return true;
+            if (!models::credential_limits::validUtf8(summary.title) ||
+                !models::credential_limits::validUtf8(summary.username)) {
+                scanError = "vault_access_failed"; return false;
+            }
+            const std::string_view title = summary.title.empty() ? std::string_view("(Sans titre)") : summary.title;
+            std::size_t titleSize = 0, usernameSize = 0;
+            std::size_t needed = IdPrefix.size() + summary.id.size() * 2 + TitlePrefix.size()
+                + UsernamePrefix.size() + 1 + !firstMatch + 2; // closing array/object
+            if (!escapedJsonStringSize(title, titleSize) || !escapedJsonStringSize(summary.username, usernameSize)
+                || !addSize(needed, titleSize) || !addSize(needed, usernameSize)
+                || needed > scratch.size() - used) {
+                scanError = "response_too_large"; return false;
+            }
+            auto access = scratch.writeAccess();
+            if (!access) { scanError = "memory_protection_failed"; return false; }
+            auto* output = access.bytes().data() + used;
+            if (!firstMatch) *output++ = ',';
+            appendBytes(output, IdPrefix);
+            for (const auto byte : summary.id) { *output++ = Hex[byte >> 4]; *output++ = Hex[byte & 15]; }
+            appendBytes(output, TitlePrefix);
+            appendJsonString(output, title);
+            appendBytes(output, UsernamePrefix);
+            appendJsonString(output, summary.username);
+            *output++ = '}';
+            used = static_cast<std::size_t>(output - access.bytes().data());
+            if (!access.finish()) { scanError = "memory_protection_failed"; return false; }
+            firstMatch = false;
+            return true;
+        });
+        if (!request.current()) return NativeRequestResponse{};
         if (result != VaultAccessResult::Success) {
+            scratch = core::SecureBuffer(0);
+            if (scanError && result == VaultAccessResult::Failed && vaultAccess.isLeaseCurrent(lease))
+                return errorResponse(scanError, false, lease.generation);
             return accessFailureResponse(result, vaultAccess, lease.generation);
         }
         if (!vaultAccess.isLeaseCurrent(lease)) {
-            return lockedResponse(
-                !vaultAccess.acquireLease().unlocked, lease.generation);
+            scratch = core::SecureBuffer(0);
+            return lockedResponse(!vaultAccess.acquireLease().unlocked, lease.generation);
         }
-
-        QJsonArray matches;
-        for (const auto& summary : summaries) {
-            if (!isValidUtf8(summary.url) ||
-                !core::SiteMatcher::matchesOrigin(
-                    requestedUrl, summary.url)) {
-                if (!isValidUtf8(summary.url)) {
-                    return errorResponse(
-                        "vault_access_failed", false, lease.generation);
-                }
-                continue;
-            }
-
-            if (!isValidUtf8(summary.title) ||
-                !isValidUtf8(summary.username)) {
-                return errorResponse(
-                    "vault_access_failed", false, lease.generation);
-            }
-
-            QString title = QString::fromUtf8(
-                summary.title.data(),
-                static_cast<qsizetype>(summary.title.size()));
-            if (title.isEmpty()) {
-                title = QStringLiteral("(Sans titre)");
-            }
-
-            const QByteArray idBytes(
-                reinterpret_cast<const char*>(summary.id.data()),
-                static_cast<qsizetype>(summary.id.size()));
-
-            matches.append(QJsonObject{
-                {"id", QString::fromLatin1(idBytes.toHex())},
-                {"title", title},
-                {"username", QString::fromUtf8(
-                    summary.username.data(),
-                    static_cast<qsizetype>(summary.username.size()))}
-            });
+        if (!request.current() || scratch.empty()) return NativeRequestResponse{};
+        {
+            auto access = scratch.writeAccess();
+            if (!access) return errorResponse("memory_protection_failed", false, lease.generation);
+            auto* output = access.bytes().data() + used;
+            appendBytes(output, "]}");
+            used += 2;
+            if (!access.finish()) return errorResponse("memory_protection_failed", false, lease.generation);
         }
-
-        if (!vaultAccess.isLeaseCurrent(lease)) {
-            return lockedResponse(
-                !vaultAccess.acquireLease().unlocked, lease.generation);
-        }
-
-        try {
-            const QByteArray payload = QJsonDocument(QJsonObject{
-                {"ok", true},
-                {"type", "credential_matches"},
-                {"credentials", matches}
-            }).toJson(QJsonDocument::Compact);
-
-            if (payload.isEmpty() ||
-                payload.size() >
-                    static_cast<qsizetype>(NativeMessageMaxPayloadBytes)) {
-                return errorResponse(
-                    "response_too_large", false, lease.generation);
-            }
-
-            return responseFromBytes(
-                std::span<const unsigned char>(
-                    reinterpret_cast<const unsigned char*>(payload.constData()),
-                    static_cast<std::size_t>(payload.size())),
-                false, lease.generation);
-        } catch (...) {
-            return errorResponse("vault_access_failed", false, lease.generation);
-        }
+        return detail::NativeRequestResponseBuilder::fromPayload(std::move(scratch), false, lease.generation, used);
     }
 
-    const QJsonValue requestedIdValue = request.value("id");
-    models::EntryId entryId{};
-    if (!requestedIdValue.isString() ||
-        !parseCanonicalEntryId(requestedIdValue.toString(), entryId)) {
-        return errorResponse(
-            "invalid_credential_id", false, lease.generation);
-    }
-
-    std::vector<models::CredentialSummary> summaries;
-    SummaryVectorWiper summariesWiper(summaries);
-
-    const VaultAccessResult summariesResult =
-        vaultAccess.copySummaries(lease, summaries);
-    if (summariesResult != VaultAccessResult::Success) {
-        return accessFailureResponse(
-            summariesResult, vaultAccess, lease.generation);
-    }
-    if (!vaultAccess.isLeaseCurrent(lease)) {
-        return lockedResponse(
-            !vaultAccess.acquireLease().unlocked, lease.generation);
-    }
-
-    bool found = false;
-    for (const auto& summary : summaries) {
-        if (summary.id != entryId) {
-            continue;
-        }
-        if (!isValidUtf8(summary.url)) {
-            return errorResponse(
-                "vault_access_failed", false, lease.generation);
-        }
-        if (core::SiteMatcher::matchesOrigin(requestedUrl, summary.url)) {
-            found = true;
-            break;
-        }
-    }
-    if (!found) {
-        return errorResponse(
-            "credential_not_found", false, lease.generation);
-    }
+    if (!idValid) return errorResponse("invalid_credential_id", false, lease.generation);
 
     models::Credential credential;
     CredentialWiper credentialWiper(credential);
 
-    const VaultAccessResult credentialResult =
-        vaultAccess.loadCredential(lease, entryId, credential);
+    const VaultAccessResult credentialResult = vaultAccess.loadCredentialIf(lease, entryId,
+        [&](const models::CredentialSummaryView& summary) {
+            return request.current() && vaultAccess.isLeaseCurrent(lease)
+                && summary.id == entryId && models::credential_limits::validUtf8(summary.url)
+                && origin.matches(summary.url);
+        }, credential);
+    if (!request.current()) return NativeRequestResponse{};
     if (credentialResult != VaultAccessResult::Success) {
         if (credentialResult == VaultAccessResult::Locked ||
             credentialResult == VaultAccessResult::SessionChanged) {
@@ -609,20 +444,20 @@ NativeRequestResponse handleRequest(
                 !vaultAccess.acquireLease().unlocked, lease.generation);
         }
 
-        return errorResponse(
-            "credential_not_found", false, lease.generation);
+        return errorResponse(credentialResult == VaultAccessResult::MemoryProtectionFailed
+            ? "memory_protection_failed" : "credential_not_found", false, lease.generation);
     }
     if (!vaultAccess.isLeaseCurrent(lease)) {
         return lockedResponse(
             !vaultAccess.acquireLease().unlocked, lease.generation);
     }
-    if (!isValidUtf8(credential.url) ||
-        !isValidUtf8(credential.username) ||
-        !isValidUtf8(credential.password)) {
+    if (!models::credential_limits::validUtf8(credential.url) ||
+        !models::credential_limits::validUtf8(credential.username) ||
+        !models::credential_limits::validUtf8(credential.password)) {
         return errorResponse("vault_access_failed", false, lease.generation);
     }
     if (credential.id != entryId ||
-        !core::SiteMatcher::matchesOrigin(requestedUrl, credential.url)) {
+        !origin.matches(credential.url)) {
         return errorResponse(
             "credential_not_found", false, lease.generation);
     }
@@ -631,28 +466,31 @@ NativeRequestResponse handleRequest(
             !vaultAccess.acquireLease().unlocked, lease.generation);
     }
 
-    core::SecureBuffer payload(0);
     const SecretResponseBuildResult buildResult =
-        buildSecretResponse(payload, credential);
+        buildSecretResponse(scratch, credential);
+    credential.clear();
     if (buildResult == SecretResponseBuildResult::TooLarge) {
         return errorResponse("response_too_large", false, lease.generation);
     }
     if (buildResult != SecretResponseBuildResult::Success) {
-        return errorResponse("vault_access_failed", false, lease.generation);
+        return errorResponse(buildResult == SecretResponseBuildResult::ProtectionFailed
+            ? "memory_protection_failed" : "vault_access_failed", false, lease.generation);
     }
 
-    // Dans l'architecture actuelle, le contrat mono-thread exclut toute
-    // invalidation entre ce contrôle et le retour. Le contrôle final efface
-    // néanmoins le secret si un adaptateur ne respecte pas ce contrat ; le
-    // futur transport devra conserver cette propriété jusqu'à sa mise en file.
+    if (!scratch.seal()) return errorResponse("memory_protection_failed", false, lease.generation);
+    // Revalidate before handing the sealed response to the transport.
+    if (!request.current()) return NativeRequestResponse{};
     if (!vaultAccess.isLeaseCurrent(lease)) {
-        payload = core::SecureBuffer(0);
+        scratch = core::SecureBuffer(0);
         return lockedResponse(
             !vaultAccess.acquireLease().unlocked, lease.generation);
     }
 
+    if (!request.current() || scratch.empty()) return NativeRequestResponse{};
     return detail::NativeRequestResponseBuilder::fromPayload(
-        std::move(payload), false, lease.generation);
+        std::move(scratch), false, lease.generation);
+    } catch (const core::MemoryProtectionError&) {
+        return errorResponse("memory_protection_failed", false, lease.generation);
     } catch (...) {
         return errorResponse("vault_access_failed", false, lease.generation);
     }
@@ -661,17 +499,20 @@ NativeRequestResponse handleRequest(
 } // namespace
 
 NativeRequestResponse::NativeRequestResponse(
-    bool requestVaultActivationValue) noexcept
+    bool requestVaultActivationValue, bool memoryProtectionFailed) noexcept
     : requestVaultActivation(requestVaultActivationValue)
+    , memoryProtectionFailed_(memoryProtectionFailed)
 {
 }
 
 NativeRequestResponse::NativeRequestResponse(
     core::SecureBuffer&& payload,
     bool requestVaultActivationValue,
-    std::uint64_t sessionGenerationValue) noexcept
+    std::uint64_t sessionGenerationValue,
+    std::size_t payloadSize) noexcept
     : requestVaultActivation(requestVaultActivationValue)
     , payload_(std::move(payload))
+    , payloadSize_(payloadSize)
     , sessionGeneration_(sessionGenerationValue)
 {
 }
@@ -685,7 +526,9 @@ NativeRequestResponse::NativeRequestResponse(
     NativeRequestResponse&& other) noexcept
     : requestVaultActivation(other.requestVaultActivation)
     , payload_(std::move(other.payload_))
+    , payloadSize_(std::exchange(other.payloadSize_, 0))
     , sessionGeneration_(other.sessionGeneration_)
+    , memoryProtectionFailed_(std::exchange(other.memoryProtectionFailed_, false))
 {
     other.requestVaultActivation = false;
     other.sessionGeneration_ = 0;
@@ -698,7 +541,9 @@ NativeRequestResponse& NativeRequestResponse::operator=(
         wipePayload();
         payload_ = std::move(other.payload_);
         requestVaultActivation = other.requestVaultActivation;
+        payloadSize_ = std::exchange(other.payloadSize_, 0);
         sessionGeneration_ = other.sessionGeneration_;
+        memoryProtectionFailed_ = std::exchange(other.memoryProtectionFailed_, false);
         other.requestVaultActivation = false;
         other.sessionGeneration_ = 0;
     }
@@ -710,13 +555,9 @@ bool NativeRequestResponse::hasPayload() const noexcept
     return !payload_.empty();
 }
 
-std::span<const unsigned char> NativeRequestResponse::payloadView() const noexcept
+std::size_t NativeRequestResponse::payloadSize() const noexcept
 {
-    if (payload_.empty()) {
-        return {};
-    }
-
-    return {payload_.data(), payload_.size()};
+    return payload_.empty() ? 0 : payloadSize_;
 }
 
 bool NativeRequestResponse::hasSessionGeneration() const noexcept
@@ -732,24 +573,33 @@ std::uint64_t NativeRequestResponse::sessionGeneration() const noexcept
 core::SecureBuffer NativeRequestResponse::takePayload() && noexcept
 {
     core::SecureBuffer payload = std::move(payload_);
+    payloadSize_ = 0;
     requestVaultActivation = false;
     sessionGeneration_ = 0;
+    memoryProtectionFailed_ = false;
     return payload;
 }
 
 void NativeRequestResponse::wipePayload() noexcept
 {
     payload_ = core::SecureBuffer(0);
+    payloadSize_ = 0;
     sessionGeneration_ = 0;
+    memoryProtectionFailed_ = false;
 }
 
 NativeRequestResponse detail::NativeRequestResponseBuilder::fromPayload(
     core::SecureBuffer&& payload,
     bool requestVaultActivation,
-    std::uint64_t sessionGeneration) noexcept
+    std::uint64_t sessionGeneration,
+    std::size_t payloadSize) noexcept
 {
+    if (!payloadSize) payloadSize = payload.size();
+    if (!payloadSize || payloadSize > payload.size() || payloadSize > NativeMessageMaxPayloadBytes)
+        return NativeRequestResponse(requestVaultActivation);
+    if (!payload.seal()) return NativeRequestResponse(requestVaultActivation, true);
     return NativeRequestResponse(
-        std::move(payload), requestVaultActivation, sessionGeneration);
+        std::move(payload), requestVaultActivation, sessionGeneration, payloadSize);
 }
 
 NativeRequestProcessor::NativeRequestProcessor(
@@ -759,7 +609,7 @@ NativeRequestProcessor::NativeRequestProcessor(
 }
 
 NativeRequestResponse NativeRequestProcessor::handle(
-    const QJsonObject& request) const
+    const NativeRequest& request) const
 {
     // SecureBuffer repose sur l'allocateur de libsodium. L'initialisation est
     // idempotente et doit aussi avoir eu lieu pour répondre à un coffre encore
@@ -769,7 +619,9 @@ NativeRequestResponse NativeRequestProcessor::handle(
     }
 
     try {
-        return handleRequest(vaultAccess_, request);
+        auto response = handleRequest(vaultAccess_, request);
+        if (!request.current()) return NativeRequestResponse{};
+        return response;
     } catch (...) {
         return errorResponse("vault_access_failed");
     }

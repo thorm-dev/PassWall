@@ -1,4 +1,6 @@
+#include "storage/vault_file_checks.hpp"
 #include "services/backup_series_rotation_service.hpp"
+#include "services/v2_backup_candidate.hpp"
 
 #include "services/backup_publication_verifier.hpp"
 #include "services/backup_series_identity.hpp"
@@ -236,9 +238,7 @@ bool openCandidate(const BackupSeriesVersion& candidate,
         diagnostic = posixDiagnostic(QStringLiteral("Identification du candidat impossible"));
         return false;
     }
-    if (!sameFileState(named, opened) || !S_ISREG(opened.st_mode)
-        || opened.st_uid != ::geteuid() || opened.st_nlink != 1
-        || (opened.st_mode & 07777) != 0600 || opened.st_size <= 0
+    if (!sameFileState(named, opened) || !storage::privateVaultFile(opened, storage::VaultFileMode::Writable) || opened.st_size <= 0
         || fileIdentity(opened) != candidate.identity) {
         diagnostic = QStringLiteral("Candidat substitué, lié ou non protégé.");
         return false;
@@ -341,6 +341,35 @@ bool validatePublicationContents(const BackupSeriesRotationRequest& request,
 {
     const auto* published = findVersion(inspection.admissible,
         request.publication.publishedPath);
+    if (request.v2Proof) {
+        const auto& proof = *request.v2Proof;
+        backup_protocol_v2::Request verification;
+        verification.token = proof.token;
+        verification.family = proof.reference.vaultId;
+        verification.publicKey = proof.publicKey;
+        backup_protocol_v2::Candidate candidate;
+        struct ScanControl {
+            const BackupSeriesRotationRequest& request;
+            static bool cancelled(void* context, SnapshotCheckpoint) noexcept {
+                const auto& r = static_cast<ScanControl*>(context)->request;
+                return stopRequested(r.control, BackupSeriesRotationCheckpoint::BeforeInspection,
+                    r.publication.publishedPath);
+            }
+        } scan{request};
+        if (!published || !request.publication.receipt || !proof.token
+            || QByteArray(reinterpret_cast<const char*>(verification.family.data()),
+                qsizetype(verification.family.size())) != request.vaultId
+            || !inspectV2BackupCandidate(request.publication.publishedPath, verification, candidate, diagnostic,
+                {ScanControl::cancelled,&scan})
+            || candidate.reference != proof.reference
+            || candidate.material != *request.publication.receipt
+            || candidate.material.device != published->identity.device
+            || candidate.material.inode != published->identity.inode) {
+            if (diagnostic.isEmpty()) diagnostic = QStringLiteral("Preuve V2 de la nouvelle publication incohérente.");
+            return false;
+        }
+        return true;
+    }
     SnapshotSourceIdentity identity;
     SnapshotVaultContents contents;
     std::string structuralError;

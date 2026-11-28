@@ -1,5 +1,7 @@
+#include "storage/vault_file_checks.hpp"
 #include "services/backup_publication_verifier_internal.hpp"
 #include "services/backup_protocol.hpp"
+#include "services/backup_filesystem_policy.hpp"
 
 #include <QCryptographicHash>
 #include <QFile>
@@ -7,7 +9,6 @@
 #include <array>
 #include <cerrno>
 #include <fcntl.h>
-#include <linux/magic.h>
 #include <sys/vfs.h>
 #include <utility>
 
@@ -50,11 +51,8 @@ bool openDirectory(const QString& path, Fd& dir, QString& error)
     if (::fstat(dir.value, &s) != 0 || s.st_uid != ::geteuid() || (s.st_mode & 0022))
         return fail(error, "Destination de rotation non privée en écriture.");
     if (::fstatfs(dir.value, &fs) != 0) return systemFailure(error, "Système de fichiers non identifiable");
-    switch (fs.f_type) {
-    case EXT4_SUPER_MAGIC: case TMPFS_MAGIC: case XFS_SUPER_MAGIC:
-    case BTRFS_SUPER_MAGIC: case F2FS_SUPER_MAGIC: case OVERLAYFS_SUPER_MAGIC: return true;
-    default: return fail(error, "Rotation non prise en charge sur ce système de fichiers.");
-    }
+    return backupPublicationMethod(fs.f_type) != BackupPublicationMethod::Unsupported
+        || fail(error, "Vérification non prise en charge sur ce système de fichiers.");
 }
 void extendedIdentity(int fd, quint64& mount, QString& birth)
 {
@@ -84,9 +82,16 @@ bool inspect(const QString& path, Opened& o, QString& error, SnapshotCancellatio
     struct stat parent {};
     if (::fstat(o.directory.value, &parent) != 0 || ::fstat(o.file.value, &o.stable) != 0)
         return systemFailure(error, "Identité de version inaccessible");
-    if (!S_ISREG(o.stable.st_mode) || o.stable.st_uid != ::geteuid() || o.stable.st_nlink != 1
-        || (o.stable.st_mode & 0777) != 0600 || o.stable.st_size <= 0)
+    if (!storage::privateVaultFile(o.stable, storage::VaultFileMode::Writable) || o.stable.st_size <= 0)
         return fail(error, "Version non régulière, liée ou permissions ambiguës.");
+    std::string companionError;
+    const auto noCompanions = [&] {
+        if (storage::checkVaultCompanionsAt(o.directory.value, o.name.toStdString(),
+                storage::VaultCompanions::None, companionError)) return true;
+        error = QString::fromStdString(companionError);
+        return false;
+    };
+    if (!noCompanions()) return false;
     auto& e = o.evidence;
     e.device = o.stable.st_dev; e.inode = o.stable.st_ino; e.size = o.stable.st_size;
     e.directoryDevice = parent.st_dev; e.directoryInode = parent.st_ino;
@@ -113,6 +118,7 @@ bool inspect(const QString& path, Opened& o, QString& error, SnapshotCancellatio
         || ::fstatat(o.directory.value, o.name.constData(), &named, AT_SYMLINK_NOFOLLOW) != 0
         || !sameStat(o.stable, after) || !sameStat(o.stable, named))
         return fail(error, "Version substituée ou modifiée pendant la vérification.");
+    if (!noCompanions()) return false;
     e.sha256 = hash.result();
     return true;
 }

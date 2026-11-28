@@ -265,7 +265,7 @@ bool BackupDestinationPreparer::prepare(
     const SnapshotDirectoryIdentity* expectedFamily,
     const SnapshotDirectoryIdentity* expectedSeries,
     storage::VaultOperationGuard* existingSnapshotAccess,
-    const BackupInstallationIdentity* installationIdentity)
+    const BackupInstallationIdentity* installationIdentity, storage::VaultSchemaVersion version)
 {
     output = {};
     error.clear();
@@ -315,7 +315,7 @@ bool BackupDestinationPreparer::prepare(
 
     VaultFileIdentity observed;
     QString inspectionError;
-    if (!VaultPreferencesStore::inspectVault(vaultPath, observed, inspectionError))
+    if (!VaultPreferencesStore::inspectVault(vaultPath, observed, inspectionError, version))
         return fail(error, inspectionError.isEmpty()
             ? QStringLiteral("Identité du coffre impossible à vérifier.")
             : inspectionError);
@@ -375,6 +375,7 @@ bool BackupDestinationPreparer::prepare(
             "Le coffre a changé pendant la préparation de sa destination."));
 
     output.sourceIdentity_ = observed;
+    output.version_ = version;
     output.vaultPath_ = vaultPath;
     output.vaultId_ = observed.vaultId;
     output.bindingGeneration_ = bindingGeneration;
@@ -460,7 +461,7 @@ bool BackupDestinationPreparer::revalidate(
     VaultFileIdentity observed;
     QString inspectionError;
     if (!VaultPreferencesStore::inspectVault(
-            prepared.vaultPath_, observed, inspectionError)
+            prepared.vaultPath_, observed, inspectionError, prepared.version_)
         || !sameVault(prepared.sourceIdentity_, observed))
         return fail(error, inspectionError.isEmpty()
             ? QStringLiteral("Identité du coffre devenue incohérente.")
@@ -500,7 +501,8 @@ bool BackupDestinationPreparer::startPreparedSnapshot(
     PreparedBackupDestination& prepared, const VaultFileIdentity& expectedVault,
     quint64 expectedBindingGeneration, BackupJob& job, QString& error)
 {
-    if (!revalidate(prepared, expectedVault, expectedBindingGeneration, error)) {
+    if (prepared.version_ != storage::VaultSchemaVersion::V1
+        || !revalidate(prepared, expectedVault, expectedBindingGeneration, error)) {
         prepared = {};
         return false;
     }
@@ -514,6 +516,34 @@ bool BackupDestinationPreparer::startPreparedSnapshot(
         error = job.startError().isEmpty()
             ? QStringLiteral("Démarrage de la sauvegarde préparée refusé.")
             : job.startError();
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool BackupDestinationPreparer::startPreparedV2Snapshot(
+    PreparedBackupDestination& prepared, const VaultFileIdentity& expectedVault,
+    quint64 expectedBindingGeneration, BackupJob& job,
+    const backup_protocol_v2::Request& request, BackupJob::V2Callbacks callbacks,
+    QString& error)
+{
+    const QByteArray family(reinterpret_cast<const char*>(request.family.data()),
+        qsizetype(request.family.size()));
+    if (prepared.version_ != storage::VaultSchemaVersion::V2
+        || !request.snapshotAccess || request.source != prepared.vaultPath_
+        || request.destination != prepared.destinationPath_
+        || request.sourceIdentity != SnapshotSourceIdentity{expectedVault.device, expectedVault.inode}
+        || request.directory != prepared.seriesIdentity_ || family != expectedVault.vaultId
+        || !revalidate(prepared, expectedVault, expectedBindingGeneration, error)) {
+        prepared = {};
+        if (error.isEmpty()) error = QStringLiteral("Autorité V2 et destination préparée incohérentes.");
+        return false;
+    }
+    auto access = std::move(prepared.snapshotAccess_);
+    prepared = {};
+    if (!job.startV2Reserved(request, std::move(access), std::move(callbacks))) {
+        error = job.startError();
         return false;
     }
     error.clear();

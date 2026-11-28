@@ -23,6 +23,7 @@ namespace {
 using passwall::core::SecureBuffer;
 using passwall::gui::MainWindow;
 using passwall::services::VaultLifecycleService;
+using passwall::services::VaultFileIdentity;
 
 enum class ServiceBehavior { RealService, ThrowWithPartialKey, FailWithPartialKey };
 struct ServiceFailure {};
@@ -44,21 +45,22 @@ struct CleanupProbe {
 // au vrai service, y compris pour les autres suites GUI existantes.
 thread_local CleanupProbe* activeProbe = nullptr;
 
-using LifecycleCall = bool (*)(const std::string&, const std::string&,
-                               SecureBuffer&, std::string&);
+using LifecycleCall = bool (*)(const std::string&, std::string_view,
+                               SecureBuffer&, std::string&, VaultFileIdentity*);
 
 bool callWithProbe(LifecycleCall realCall, const std::string& path,
-                   const std::string& password, SecureBuffer& key, std::string& error)
+                   std::string_view password, SecureBuffer& key, std::string& error,
+                   VaultFileIdentity* identity)
 {
     if (activeProbe == nullptr)
-        return realCall(path, password, key, error);
+        return realCall(path, password, key, error, identity);
 
     auto& probe = *activeProbe;
     ++probe.calls;
     probe.passwordMemory = password.data();
     probe.passwordSize = password.size();
     if (probe.behavior == ServiceBehavior::RealService)
-        return realCall(path, password, key, error);
+        return realCall(path, password, key, error, identity);
 
     // Éprouver aussi le nettoyage d'une sortie partiellement construite.
     key = SecureBuffer(passwall::core::KeySize);
@@ -99,28 +101,28 @@ extern "C" void __wrap_sodium_memzero(void* memory, std::size_t size)
     }
 }
 
-extern "C" bool realCreateVault(const std::string&, const std::string&,
-                                 SecureBuffer&, std::string&)
-    asm("__real__ZN8passwall8services21VaultLifecycleService11createVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES9_RNS_4core12SecureBufferERS7_");
-extern "C" bool wrappedCreateVault(const std::string&, const std::string&,
-                                    SecureBuffer&, std::string&)
-    asm("__wrap__ZN8passwall8services21VaultLifecycleService11createVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES9_RNS_4core12SecureBufferERS7_");
-extern "C" bool wrappedCreateVault(const std::string& path, const std::string& password,
-                                    SecureBuffer& key, std::string& error)
+extern "C" bool realCreateVault(const std::string&, std::string_view,
+                                 SecureBuffer&, std::string&, VaultFileIdentity*)
+    asm("__real__ZN8passwall8services21VaultLifecycleService11createVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt17basic_string_viewIcS5_ERNS_4core12SecureBufferERS7_PNS0_17VaultFileIdentityE");
+extern "C" bool wrappedCreateVault(const std::string&, std::string_view,
+                                    SecureBuffer&, std::string&, VaultFileIdentity*)
+    asm("__wrap__ZN8passwall8services21VaultLifecycleService11createVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt17basic_string_viewIcS5_ERNS_4core12SecureBufferERS7_PNS0_17VaultFileIdentityE");
+extern "C" bool wrappedCreateVault(const std::string& path, std::string_view password,
+                                    SecureBuffer& key, std::string& error, VaultFileIdentity* identity)
 {
-    return callWithProbe(realCreateVault, path, password, key, error);
+    return callWithProbe(realCreateVault, path, password, key, error, identity);
 }
 
-extern "C" bool realUnlockVault(const std::string&, const std::string&,
-                                 SecureBuffer&, std::string&)
-    asm("__real__ZN8passwall8services21VaultLifecycleService11unlockVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES9_RNS_4core12SecureBufferERS7_");
-extern "C" bool wrappedUnlockVault(const std::string&, const std::string&,
-                                    SecureBuffer&, std::string&)
-    asm("__wrap__ZN8passwall8services21VaultLifecycleService11unlockVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES9_RNS_4core12SecureBufferERS7_");
-extern "C" bool wrappedUnlockVault(const std::string& path, const std::string& password,
-                                    SecureBuffer& key, std::string& error)
+extern "C" bool realUnlockVault(const std::string&, std::string_view,
+                                 SecureBuffer&, std::string&, VaultFileIdentity*)
+    asm("__real__ZN8passwall8services21VaultLifecycleService11unlockVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt17basic_string_viewIcS5_ERNS_4core12SecureBufferERS7_PNS0_17VaultFileIdentityE");
+extern "C" bool wrappedUnlockVault(const std::string&, std::string_view,
+                                    SecureBuffer&, std::string&, VaultFileIdentity*)
+    asm("__wrap__ZN8passwall8services21VaultLifecycleService11unlockVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt17basic_string_viewIcS5_ERNS_4core12SecureBufferERS7_PNS0_17VaultFileIdentityE");
+extern "C" bool wrappedUnlockVault(const std::string& path, std::string_view password,
+                                    SecureBuffer& key, std::string& error, VaultFileIdentity* identity)
 {
-    return callWithProbe(realUnlockVault, path, password, key, error);
+    return callWithProbe(realUnlockVault, path, password, key, error, identity);
 }
 
 namespace {
@@ -164,7 +166,7 @@ protected:
         QSettings settings("PassWall", "PassWall");
         settings.clear();
         settings.setValue("security/autoLockMinutes", 1);
-        window = MainWindow::createForHistoricalTests();
+        window = MainWindow::createForGenerationalTests();
         window->setLifecycleProtectionValidator([] { return true; }, [] {});
         window->setLifecycleProtectionAvailable(true);
         window->show();

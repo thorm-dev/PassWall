@@ -1,12 +1,18 @@
 
 #include "services/vault_lifecycle_service.hpp"
+#include "services/vault_creation_internal.hpp"
 
 #include "services/vault_key_service.hpp"
+#include "services/credential_service.hpp"
 #include "services/vault_preferences_store.hpp"
+#include "services/managed_backup_zone.hpp"
 #include "storage/vault_storage.hpp"
+#include "storage/vault_file_checks.hpp"
 #include "storage/vault_operation_guard.hpp"
 
 #include <sodium.h>
+#include <QDir>
+#include <QFileInfo>
 
 #include <array>
 #include <cerrno>
@@ -21,116 +27,44 @@
 
 namespace passwall::services {
 namespace {
+using namespace vault_creation_internal;
 
-std::string makeTemporaryPath(const std::filesystem::path& finalPath)
+// Evidence belongs to the successful authentication, not to a later registry
+// lookup. Keep the cooperative file/path guard live across the observation,
+// and compare the vault_id authenticated by the key service. Failure to obtain
+// this optional evidence is NOT an authorization to track another file.
+void captureAuthenticatedIdentity(const std::string& path,
+    const VaultKeyMetadata& metadata, const storage::VaultOperationGuard& access,
+    VaultFileIdentity* output)
 {
-    std::array<unsigned char, 16> randomBytes{};
-    randombytes_buf(randomBytes.data(), randomBytes.size());
-
-    char hexadecimal[crypto_generichash_BYTES * 2 + 1]{};
-    sodium_bin2hex(
-        hexadecimal,
-        sizeof(hexadecimal),
-        randomBytes.data(),
-        randomBytes.size());
-
-    sodium_memzero(randomBytes.data(), randomBytes.size());
-
-    const std::string temporaryName =
-        "." + finalPath.filename().string() +
-        ".tmp-" + hexadecimal;
-
-    return (finalPath.parent_path() / temporaryName).string();
+    if (!output) return;
+    try {
+        VaultFileIdentity observed;
+        QString diagnostic;
+        std::string failure;
+        const auto normalized = QDir::cleanPath(QFileInfo(QString::fromStdString(path)).absoluteFilePath());
+        const QByteArray authenticatedId(reinterpret_cast<const char*>(metadata.vaultId.data()),
+            static_cast<qsizetype>(metadata.vaultId.size()));
+        if (access.matchesAccess(path, failure)
+            && VaultPreferencesStore::inspectVault(normalized, observed, diagnostic)
+            && observed.vaultId == authenticatedId
+            && access.matchesAccess(path, failure))
+            *output = std::move(observed);
+    } catch (...) {
+        *output = {};
+    }
 }
-
-struct TemporaryFiles {
-    // Allocate paths before acquiring any file. Cleanup must not allocate,
-    // including when an error message itself throws std::bad_alloc.
-    const std::array<std::string, 4> paths;
-    bool active = false;
-
-    explicit TemporaryFiles(const std::string& path)
-        : paths{path, path + "-journal", path + "-wal", path + "-shm"} {}
-    TemporaryFiles(const TemporaryFiles&) = delete;
-    TemporaryFiles& operator=(const TemporaryFiles&) = delete;
-    ~TemporaryFiles() noexcept
-    {
-        if (active)
-            for (const auto& path : paths)
-                ::unlink(path.c_str());
-    }
-};
-
-
-bool syncFile(const std::string& path, std::string& error)
-{
-    const int fd = ::open(
-        path.c_str(),
-        O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-
-    if (fd == -1) {
-        error = "Impossible d'ouvrir le coffre pour synchronisation : ";
-        error += std::strerror(errno);
-        return false;
-    }
-
-    if (::fsync(fd) != 0) {
-        const int savedErrno = errno;
-        ::close(fd);
-
-        error = "Impossible de synchroniser le fichier du coffre : ";
-        error += std::strerror(savedErrno);
-        return false;
-    }
-
-    if (::close(fd) != 0) {
-        error = "Impossible de fermer le fichier après synchronisation.";
-        return false;
-    }
-
-    return true;
-}
-
-bool syncDirectory(
-    const std::filesystem::path& path,
-    std::string& error)
-{
-    const int fd = ::open(
-        path.c_str(),
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-
-    if (fd == -1) {
-        error = "Impossible d'ouvrir le dossier du coffre : ";
-        error += std::strerror(errno);
-        return false;
-    }
-
-    if (::fsync(fd) != 0) {
-        const int savedErrno = errno;
-        ::close(fd);
-
-        error = "Impossible de synchroniser le dossier du coffre : ";
-        error += std::strerror(savedErrno);
-        return false;
-    }
-
-    if (::close(fd) != 0) {
-        error = "Impossible de fermer le dossier après synchronisation.";
-        return false;
-    }
-
-    return true;
-}
-
 
 } // namespace
 
 bool VaultLifecycleService::createVault(
     const std::string& databasePath,
-    const std::string& masterPassword,
+    std::string_view masterPassword,
     core::SecureBuffer& dataKey,
-    std::string& error)
+    std::string& error,
+    VaultFileIdentity* authenticatedIdentity)
 {
+    if (authenticatedIdentity) *authenticatedIdentity = {};
     error.clear();
     dataKey = core::SecureBuffer(0);
 
@@ -139,9 +73,10 @@ bool VaultLifecycleService::createVault(
         return false;
     }
 
+    if (!checkIndependentVaultDestination(databasePath, error)) return false;
     storage::VaultOperationGuard access;
     if (!access.tryAccess(databasePath, error)) return false;
-    if (!VaultPreferencesStore::checkRecoveryAccess(databasePath, error)) return false;
+    if (!storage::checkVaultCompanions(databasePath, storage::VaultCompanions::None, error)) return false;
     if (!core::CryptoEngine::initialize()) {
         error = "Impossible d'initialiser le moteur cryptographique.";
         return false;
@@ -183,12 +118,16 @@ bool VaultLifecycleService::createVault(
         VaultKeyService::create(password, metadata, candidateKey);
 
     if (cryptoResult != core::CryptoError::None) {
-        error = "Impossible de générer les clés du coffre.";
+        error = cryptoResult == core::CryptoError::MemoryAccessProtectionFailed
+            ? "Le système refuse de protéger les accès à la clé en mémoire."
+            : cryptoResult == core::CryptoError::MemoryProtectionFailed
+            ? "Le système refuse de verrouiller la mémoire sensible. Vérifiez la limite de mémoire verrouillable."
+            : "Impossible de générer les clés du coffre.";
         return false;
     }
 
     TemporaryFiles temporaryFiles(temporaryPath);
-    if (!storage::VaultStorage::createSchema(temporaryPath, error)) {
+    if (!storage::VaultStorage::createSchema(temporaryPath, error, &temporaryFiles.pin)) {
         return false;
     }
     // createSchema owns cleanup until it has successfully created the file.
@@ -196,59 +135,46 @@ bool VaultLifecycleService::createVault(
     temporaryFiles.active = true;
 
     if (!storage::VaultStorage::writeMetadata(
-            temporaryPath, metadata, error)) {
+            temporaryPath, metadata, error, &temporaryFiles.pin)) {
         return false;
     }
 
 
-    if (!syncFile(temporaryPath, error)) {
+    storage::VaultFilePin publishedPin;
+    if (!publish(databasePath, temporaryPath, parentPath, temporaryFiles, access, publishedPin, error))
+        return false;
+
+    // The initial guard predates publication (no inode lock yet). Obtain a
+    // fresh shared capability for the final name without releasing the old one.
+    if (authenticatedIdentity) {
+        try {
+            storage::VaultOperationGuard publishedAccess;
+            std::string diagnostic;
+            if (publishedAccess.tryAccess(databasePath, diagnostic))
+                captureAuthenticatedIdentity(databasePath, metadata, publishedAccess,
+                    authenticatedIdentity);
+        } catch (...) {
+            *authenticatedIdentity = {};
+        }
+    }
+    if (!publishedPin.unchanged(error)) {
+        if (authenticatedIdentity) *authenticatedIdentity = {};
         return false;
     }
-
-    // link() échoue si la destination existe : aucun écrasement.
-    if (::link(temporaryPath.c_str(), databasePath.c_str()) != 0) {
-        error = errno == EEXIST
-            ? "Un fichier existe déjà à cet emplacement."
-            : "Impossible de publier le coffre à son emplacement final.";
-
-        return false;
-    }
-
-    // Publication is irreversible here: retain the existing post-publication
-    // diagnostics, and never remove the final vault on a later failure.
-    temporaryFiles.active = false;
-    const bool temporaryRemoved =
-        (::unlink(temporaryPath.c_str()) == 0);
-
-    std::string syncError;
-
-    if (!syncDirectory(parentPath, syncError)) {
-        error =
-            "Le coffre a été publié, mais la synchronisation du dossier "
-            "a échoué. La durabilité après une panne n'est pas garantie. "
-            + syncError;
-        return false;
-    }
-
-    // Le coffre final est publié et le dossier a été synchronisé.
+    // Le coffre final est publié, synchronisé et admissible.
     dataKey = std::move(candidateKey);
-
-    if (!temporaryRemoved) {
-        error =
-            "Le coffre a été créé, mais son nom temporaire n'a pas pu "
-            "être supprimé. Le coffre final est disponible.";
-    }
-
     return true;
 
 }
 
 bool VaultLifecycleService::unlockVault(
     const std::string& databasePath,
-    const std::string& masterPassword,
+    std::string_view masterPassword,
     core::SecureBuffer& dataKey,
-    std::string& error)
+    std::string& error,
+    VaultFileIdentity* authenticatedIdentity)
 {
+    if (authenticatedIdentity) *authenticatedIdentity = {};
     error.clear();
     dataKey = core::SecureBuffer(0);
 
@@ -259,11 +185,15 @@ bool VaultLifecycleService::unlockVault(
 
     storage::VaultOperationGuard access;
     if (!access.tryAccess(databasePath, error)) return false;
-    if (!VaultPreferencesStore::checkRecoveryAccess(databasePath, error)) return false;
+    const bool managedRead = isManagedBackupZone(QString::fromStdString(databasePath));
+    const auto companions = managedRead ? storage::VaultCompanions::None : storage::VaultCompanions::AllowRollbackJournal;
+    storage::VaultFilePin pin;
+    if (!pin.open(databasePath, managedRead ? storage::VaultFileMode::Readable : storage::VaultFileMode::Writable, error)
+        || !pin.companions(companions, error)) return false;
     services::VaultKeyMetadata metadata;
 
-    if (!storage::VaultStorage::readMetadata(
-            databasePath, metadata, error)) {
+    if (!storage::VaultStorage::readMetadataAdmitted(
+            databasePath, access, metadata, error) || !pin.unchanged(error)) {
         return false;
     }
 
@@ -273,15 +203,32 @@ bool VaultLifecycleService::unlockVault(
     const auto password = std::span<const unsigned char>(
         passwordBytes, masterPassword.size());
 
+    core::SecureBuffer candidateKey(0);
     const core::CryptoError result =
-        VaultKeyService::unlock(password, metadata, dataKey);
+        VaultKeyService::unlock(password, metadata, candidateKey);
 
     if (result == core::CryptoError::None) {
+        // Keep the derived key in a local wipe-on-exit candidate until all
+        // physical checks have succeeded, including possible diagnostic exceptions.
+        if (!CredentialService::verifyForUnlock(databasePath, candidateKey, metadata, pin, error)) {
+            error = "Impossible de vérifier le coffre. " + error;
+            return false;
+        }
+        captureAuthenticatedIdentity(databasePath, metadata, access, authenticatedIdentity);
+        if (!access.matchesAccess(databasePath, error) || !pin.companions(companions, error)) {
+            if (authenticatedIdentity) *authenticatedIdentity = {};
+            return storage::fileCheckFailure(error, "Identité physique du coffre changée pendant l'authentification.");
+        }
+        dataKey = std::move(candidateKey);
         return true;
     }
 
     if (result == core::CryptoError::AuthenticationFailed) {
         error = "Mot de passe maître incorrect ou données cryptographiques altérées.";
+    } else if (result == core::CryptoError::MemoryAccessProtectionFailed) {
+        error = "Le système refuse de protéger les accès à la clé en mémoire.";
+    } else if (result == core::CryptoError::MemoryProtectionFailed) {
+        error = "Le système refuse de verrouiller la mémoire sensible. Vérifiez la limite de mémoire verrouillable.";
     } else if (result == core::CryptoError::InvalidInput) {
         error = "Le format du coffre ou ses paramètres sont incompatibles ou invalides.";
     } else {

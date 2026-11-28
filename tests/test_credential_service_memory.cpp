@@ -1,6 +1,8 @@
+#include "secure_model_test_helpers.hpp"
 #include "models/credential.hpp"
 #include "services/credential_service.hpp"
 #include "services/vault_lifecycle_service.hpp"
+#include "services/vault_preferences_store.hpp"
 #include "storage/sqlite_connection_config.hpp"
 
 #include <gtest/gtest.h>
@@ -32,7 +34,7 @@ using passwall::services::CredentialService;
 constexpr std::size_t PasswordField = 3;
 constexpr std::size_t NotesField = 4;
 
-std::array<const std::string*, 5> fields(const Credential& credential) noexcept
+std::array<const Credential::Field*, 5> fields(const Credential& credential) noexcept
 {
     return {&credential.title, &credential.url, &credential.username,
             &credential.password, &credential.notes};
@@ -40,11 +42,7 @@ std::array<const std::string*, 5> fields(const Credential& credential) noexcept
 
 void wipeTestCredential(Credential& credential) noexcept
 {
-    for (auto* field : {&credential.title, &credential.url, &credential.username,
-                        &credential.password, &credential.notes}) {
-        sodium_memzero(field->data(), field->size());
-        field->clear();
-    }
+    credential.clear();
 }
 
 bool sameCredential(const Credential& first, const Credential& second,
@@ -101,10 +99,11 @@ struct MemoryProbe {
     std::array<PlaintextAllocation, 4> plaintexts{};
     std::size_t stringCount = 0;
     std::size_t plaintextCount = 0;
-    int failNotesGroup = -1;
+    int failPlaintextGroup = -1;
     CommitBehavior commitBehavior = CommitBehavior::Normal;
     bool allocationFailureInjected = false;
-    bool passwordCopiedBeforeFailure = false;
+    bool failAllocationAfterWrite = false;
+    bool allocationFailureArmed = false;
     bool commitFaultInjected = false;
     bool writePendingAtCommit = false;
     bool copiesZeroedAtCommit = false;
@@ -189,6 +188,11 @@ extern "C" void* wrappedNew(std::size_t size)
 {
     if (activeProbe != nullptr) {
         auto& probe = *activeProbe;
+        if (probe.allocationFailureArmed) {
+            probe.allocationFailureArmed = false;
+            probe.allocationFailureInjected = true;
+            throw std::bad_alloc{};
+        }
         for (std::size_t group = 0; group < probe.sources.size(); ++group) {
             if (probe.sources[group] == nullptr)
                 continue;
@@ -196,21 +200,6 @@ extern "C" void* wrappedNew(std::size_t size)
             for (std::size_t field = 0; field < sourceFields.size(); ++field) {
                 if (size != sourceFields[field]->size() + 1)
                     continue;
-                if (field == NotesField && probe.failNotesGroup == static_cast<int>(group)) {
-                    probe.failNotesGroup = -1;
-                    probe.allocationFailureInjected = true;
-                    for (std::size_t index = 0; index < probe.stringCount; ++index) {
-                        const auto& allocation = probe.strings[index];
-                        if (allocation.group == group && allocation.field == PasswordField
-                            && !allocation.zeroed) {
-                            // Le buffer est encore vivant à cet instant précis.
-                            probe.passwordCopiedBeforeFailure = std::memcmp(
-                                allocation.memory, sourceFields[PasswordField]->data(),
-                                allocation.size) == 0;
-                        }
-                    }
-                    throw std::bad_alloc{};
-                }
                 void* memory = realNew(size);
                 if (probe.stringCount < probe.strings.size())
                     probe.strings[probe.stringCount++] =
@@ -227,21 +216,31 @@ extern "C" void* wrappedNew(std::size_t size)
 extern "C" void* __real_sodium_malloc(std::size_t);
 extern "C" void* __wrap_sodium_malloc(std::size_t size)
 {
+    if (activeProbe != nullptr) {
+        auto& probe = *activeProbe;
+        for (std::size_t group = 0; group < probe.sources.size(); ++group) {
+            const auto* source = probe.sources[group];
+            if (!source) continue;
+            std::size_t plaintextSize = 24;
+            for (const auto* field : fields(*source)) plaintextSize += field->size();
+            if (size == plaintextSize && probe.failPlaintextGroup == static_cast<int>(group)) {
+                probe.failPlaintextGroup = -1;
+                probe.allocationFailureInjected = true;
+                return nullptr;
+            }
+        }
+    }
     void* memory = __real_sodium_malloc(size);
     if (activeProbe != nullptr && memory != nullptr) {
         auto& probe = *activeProbe;
         for (const auto* source : probe.sources) {
-            if (source == nullptr)
-                continue;
-            std::size_t plaintextSize = 4 + 5 * 4; // En-tête PWC1 existant.
-            for (const auto* field : fields(*source))
-                plaintextSize += field->size();
-            if (size != plaintextSize)
-                continue;
+            if (!source) continue;
+            std::size_t plaintextSize = 24;
+            for (const auto* field : fields(*source)) plaintextSize += field->size();
+            if (size != plaintextSize) continue;
             if (probe.plaintextCount < probe.plaintexts.size())
                 probe.plaintexts[probe.plaintextCount++] = {memory, size};
-            else
-                probe.overflow = true;
+            else probe.overflow = true;
             break;
         }
     }
@@ -283,6 +282,27 @@ extern "C" void __wrap_sodium_memzero(void* memory, std::size_t size)
     }
 }
 
+// Keep the genuine SQLITE_FULL test: the page cap is a test-only privilege,
+// never granted by the production authorizer. Capture its callback via the
+// link wrapper and restore it immediately after setting the artificial cap.
+using SqlAuthorizer = int (*)(void*, int, const char*, const char*, const char*, const char*);
+namespace {
+thread_local sqlite3* lastPolicyDatabase = nullptr;
+thread_local SqlAuthorizer lastPolicy = nullptr;
+thread_local void* lastPolicyContext = nullptr;
+}
+extern "C" int __real_sqlite3_set_authorizer(sqlite3*, SqlAuthorizer, void*);
+extern "C" int __wrap_sqlite3_set_authorizer(sqlite3* database, SqlAuthorizer callback, void* context)
+{
+    const int result = __real_sqlite3_set_authorizer(database, callback, context);
+    if (result == SQLITE_OK) {
+        lastPolicyDatabase = database;
+        lastPolicy = callback;
+        lastPolicyContext = context;
+    }
+    return result;
+}
+
 extern "C" int __real_sqlite3_exec(sqlite3*, const char*,
     int (*)(void*, int, char**, char**), void*, char**);
 extern "C" int __wrap_sqlite3_exec(sqlite3* database, const char* sql,
@@ -298,13 +318,16 @@ extern "C" int __wrap_sqlite3_exec(sqlite3* database, const char* sql,
             sqlite3_int64 pages = 0;
             sqlite3_int64 applied = 0;
             char pragma[96];
-            if (!integerPragma(database, "PRAGMA main.page_count;", pages) || pages <= 0)
+            if (lastPolicyDatabase != database || lastPolicy == nullptr
+                || __real_sqlite3_set_authorizer(database, nullptr, nullptr) != SQLITE_OK)
                 return SQLITE_ERROR;
+            const bool read = integerPragma(database, "PRAGMA main.page_count;", pages) && pages > 0;
             const int length = std::snprintf(pragma, sizeof(pragma),
                 "PRAGMA main.max_page_count=%lld;", static_cast<long long>(pages));
-            if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(pragma)
-                || !integerPragma(database, pragma, applied) || applied != pages)
-                return SQLITE_ERROR;
+            const bool capped = read && length > 0 && static_cast<std::size_t>(length) < sizeof(pragma)
+                && integerPragma(database, pragma, applied) && applied == pages;
+            const int restored = __real_sqlite3_set_authorizer(database, lastPolicy, lastPolicyContext);
+            if (!capped || restored != SQLITE_OK) return SQLITE_ERROR;
             probe.pageLimit = pages;
             probe.pageLimitApplied = true;
         }
@@ -336,6 +359,8 @@ extern "C" int __wrap_sqlite3_exec(sqlite3* database, const char* sql,
         probe.writePendingAtCommit = sqlite3_get_autocommit(database) == 0
             && sqlite3_changes(database) == 1;
         probe.copiesZeroedAtCommit = probe.allStringsZeroed();
+        for (std::size_t i = 0; i < probe.plaintextCount; ++i)
+            probe.copiesZeroedAtCommit &= probe.plaintexts[i].zeroed;
         if (probe.commitBehavior != CommitBehavior::Normal) {
             probe.commitFaultInjected = true;
             if (probe.commitBehavior == CommitBehavior::Throw)
@@ -412,6 +437,11 @@ extern "C" int __wrap_sqlite3_step(sqlite3_stmt* statement)
     probe.realWriteExtended = __real_sqlite3_extended_errcode(sqlite3_db_handle(statement));
     if (result != SQLITE_DONE)
         return result;
+    if (probe.failAllocationAfterWrite) {
+        // Arm only after a real business write, before the next physical
+        // file/companion check. No production fault-injection hook.
+        probe.allocationFailureArmed = true;
+    }
     const auto fault = probe.transactionFault;
     if (fault == TransactionFault::StatementIoError) {
         // Artificial API failure after a real, uncommitted business write.
@@ -454,12 +484,18 @@ Credential fictionalCredential(bool replacement)
     // allocation des notes après celle du mot de passe, sans hook métier.
     Credential credential;
     credential.version = 97;
-    credential.title.assign(replacement ? 401 : 257, 't');
+    const auto scalarString = [](std::size_t count) {
+        std::string value;
+        value.reserve(4 * count);
+        for (std::size_t i = 0; i < count; ++i) value += "\xF0\x9F\x94\x91";
+        return value;
+    };
+    credential.title = scalarString(replacement ? 49 : 43);
     credential.url = "https://example.test/";
     credential.url.resize(replacement ? 617 : 389, 'u');
-    credential.username.assign(replacement ? 839 : 521, 'n');
-    credential.password.assign(replacement ? 1223 : 1031, 'p');
-    credential.notes.assign(replacement ? 1759 : 1543, 'f');
+    credential.username = scalarString(replacement ? 209 : 131);
+    credential.password = scalarString(replacement ? 253 : 244);
+    credential.notes = scalarString(replacement ? 439 : 385);
     return credential;
 }
 
@@ -469,6 +505,7 @@ protected:
     static inline SecureBuffer dataKey{0};
     std::unique_ptr<QTemporaryDir> directory;
     std::string path;
+    passwall::services::VaultFileIdentity identity;
     std::string error;
     Credential original;
     Credential incoming;
@@ -505,11 +542,19 @@ protected:
         const QString filename = directory->filePath(QStringLiteral("vault.pwdb"));
         ASSERT_TRUE(QFile::copy(templatePath(), filename));
         path = filename.toStdString();
+        QString identityError;
+        // The copied fixture contains the same metadata/key as the template.
+        // Capture its own physical identity before any fault injection.
+        ASSERT_TRUE(passwall::services::VaultPreferencesStore::inspectVault(filename, identity, identityError))
+            << identityError.toStdString();
+        if (dataKey.empty())
+            ASSERT_TRUE(passwall::services::VaultLifecycleService::unlockVault(
+                path, "fictitious-memory-test-master", dataKey, error)) << error;
         original = fictionalCredential(false);
-        ASSERT_TRUE(CredentialService::add(path, dataKey, original, error));
+        ASSERT_TRUE(CredentialService::add(path, dataKey, original, error, passwall::services::BackupTriggerMode::Generational, &identity));
         incoming = fictionalCredential(true);
         incoming.id = original.id;
-        sourceBefore = incoming; // Copie fictive de contrôle, hors injection.
+        sourceBefore = passwall::test::clone(incoming); // Copie fictive de contrôle, hors injection.
     }
 
     void TearDown() override
@@ -568,11 +613,25 @@ protected:
         expectStored(original);
     }
 
+    void reauthenticateAfterSafetyLock()
+    {
+        ASSERT_TRUE(dataKey.empty());
+        std::string verificationError;
+        auto retry = fictionalCredential(true);
+        const auto generation = CredentialService::currentCommitGeneration();
+        EXPECT_FALSE(CredentialService::add(path, dataKey, retry, verificationError,
+            passwall::services::BackupTriggerMode::Generational, &identity));
+        EXPECT_EQ(CredentialService::currentCommitGeneration(), generation);
+        wipeTestCredential(retry);
+        ASSERT_TRUE(passwall::services::VaultLifecycleService::unlockVault(
+            path, "fictitious-memory-test-master", dataKey, verificationError)) << verificationError;
+    }
+
     void expectRetry(bool adding)
     {
         const bool success = adding
-            ? CredentialService::add(path, dataKey, incoming, error)
-            : CredentialService::update(path, dataKey, incoming, error);
+            ? CredentialService::add(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity)
+            : CredentialService::update(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity);
         ASSERT_TRUE(success);
         EXPECT_TRUE(error.empty());
         expectStored(incoming);
@@ -582,8 +641,8 @@ protected:
 TEST_F(CredentialServiceMemoryTest, AddSuccessWipesCopiesAndOnlyPublishesIdAndVersion)
 {
     observeAddition();
-    ASSERT_TRUE(withProbe(probe, [&] { return CredentialService::add(path, dataKey, incoming, error); }));
-    expectCleanup(5, 1);
+    ASSERT_TRUE(withProbe(probe, [&] { return CredentialService::add(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity); }));
+    expectCleanup(0, 1);
     EXPECT_TRUE(sameCredential(incoming, sourceBefore, false));
     EXPECT_NE(incoming.id, sourceBefore.id);
     EXPECT_EQ(incoming.version, 1u);
@@ -594,8 +653,8 @@ TEST_F(CredentialServiceMemoryTest, AddSuccessWipesCopiesAndOnlyPublishesIdAndVe
 TEST_F(CredentialServiceMemoryTest, UpdateSuccessAvoidsIncomingCopyAndWipesPreviousEntryEarly)
 {
     observeUpdate();
-    ASSERT_TRUE(withProbe(probe, [&] { return CredentialService::update(path, dataKey, incoming, error); }));
-    expectCleanup(5, 2);
+    ASSERT_TRUE(withProbe(probe, [&] { return CredentialService::update(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity); }));
+    expectCleanup(0, 2);
     EXPECT_EQ(probe.stringsInGroup(1), 0u);
     EXPECT_TRUE(probe.copiesZeroedAtCommit);
     EXPECT_TRUE(sameCredential(incoming, sourceBefore));
@@ -607,11 +666,11 @@ TEST_F(CredentialServiceMemoryTest, AddCommitErrorWipesCopiesAndRollsBack)
     observeAddition();
     probe.commitBehavior = CommitBehavior::ReturnError;
     const auto before = persistentBytes();
-    EXPECT_FALSE(withProbe(probe, [&] { return CredentialService::add(path, dataKey, incoming, error); }));
+    EXPECT_FALSE(withProbe(probe, [&] { return CredentialService::add(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity); }));
     EXPECT_FALSE(error.empty());
     EXPECT_TRUE(probe.commitFaultInjected);
     EXPECT_TRUE(probe.writePendingAtCommit);
-    expectCleanup(5, 1);
+    expectCleanup(0, 1);
     expectFailedWithoutChanges(before);
     expectRetry(true);
 }
@@ -621,41 +680,36 @@ TEST_F(CredentialServiceMemoryTest, UpdateCommitErrorWipesCopiesAndRollsBack)
     observeUpdate();
     probe.commitBehavior = CommitBehavior::ReturnError;
     const auto before = persistentBytes();
-    EXPECT_FALSE(withProbe(probe, [&] { return CredentialService::update(path, dataKey, incoming, error); }));
+    EXPECT_FALSE(withProbe(probe, [&] { return CredentialService::update(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity); }));
     EXPECT_FALSE(error.empty());
     EXPECT_TRUE(probe.commitFaultInjected);
     EXPECT_TRUE(probe.writePendingAtCommit);
-    expectCleanup(5, 2);
+    expectCleanup(0, 2);
     expectFailedWithoutChanges(before);
     expectRetry(false);
 }
 
-TEST_F(CredentialServiceMemoryTest, AddPartialCopyAllocationFailureWipesPasswordWhileUnwinding)
+TEST_F(CredentialServiceMemoryTest, AddSecurePlaintextAllocationFailurePreservesInputAndDatabase)
 {
     observeAddition();
-    probe.failNotesGroup = 0;
+    probe.failPlaintextGroup = 0;
     const auto before = persistentBytes();
-    EXPECT_THROW(withProbe(probe, [&] { return CredentialService::add(path, dataKey, incoming, error); }), std::bad_alloc);
+    EXPECT_FALSE(withProbe(probe, [&] { return CredentialService::add(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity); }));
     EXPECT_TRUE(probe.allocationFailureInjected);
-    EXPECT_TRUE(probe.passwordCopiedBeforeFailure);
-    expectCleanup(4, 0);
-    for (std::size_t index = 0; index < probe.stringCount; ++index)
-        EXPECT_TRUE(probe.strings[index].zeroedWhileUnwinding);
+    expectCleanup(0, 0);
     expectFailedWithoutChanges(before);
     expectRetry(true);
 }
 
-TEST_F(CredentialServiceMemoryTest, UpdatePartialReadAllocationFailureCleansAndRollsBack)
+TEST_F(CredentialServiceMemoryTest, UpdateSecureReadAllocationFailureCleansAndRollsBack)
 {
     observeUpdate();
-    probe.failNotesGroup = 0;
+    probe.failPlaintextGroup = 0;
     const auto before = persistentBytes();
-    EXPECT_FALSE(withProbe(probe, [&] { return CredentialService::update(path, dataKey, incoming, error); }));
+    EXPECT_FALSE(withProbe(probe, [&] { return CredentialService::update(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity); }));
     EXPECT_TRUE(probe.allocationFailureInjected);
-    EXPECT_TRUE(probe.passwordCopiedBeforeFailure);
     EXPECT_FALSE(error.empty());
-    expectCleanup(4, 1);
-    EXPECT_EQ(probe.stringsInGroup(1), 0u);
+    expectCleanup(0, 0);
     expectFailedWithoutChanges(before);
     expectRetry(false);
 }
@@ -665,12 +719,12 @@ TEST_F(CredentialServiceMemoryTest, AddExceptionAfterInsertWipesCompleteCopyAndR
     observeAddition();
     probe.commitBehavior = CommitBehavior::Throw;
     const auto before = persistentBytes();
-    EXPECT_THROW(withProbe(probe, [&] { return CredentialService::add(path, dataKey, incoming, error); }), CommitFailure);
+    EXPECT_THROW(withProbe(probe, [&] { return CredentialService::add(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity); }), CommitFailure);
     EXPECT_TRUE(probe.commitFaultInjected);
     EXPECT_TRUE(probe.writePendingAtCommit);
-    expectCleanup(5, 1);
-    for (std::size_t index = 0; index < probe.stringCount; ++index)
-        EXPECT_TRUE(probe.strings[index].zeroedWhileUnwinding);
+    expectCleanup(0, 1);
+    EXPECT_TRUE(probe.copiesZeroedAtCommit);
+    reauthenticateAfterSafetyLock();
     expectFailedWithoutChanges(before);
     expectRetry(true);
 }
@@ -680,12 +734,13 @@ TEST_F(CredentialServiceMemoryTest, UpdateExceptionAfterWriteRollsBackWithoutCop
     observeUpdate();
     probe.commitBehavior = CommitBehavior::Throw;
     const auto before = persistentBytes();
-    EXPECT_THROW(withProbe(probe, [&] { return CredentialService::update(path, dataKey, incoming, error); }), CommitFailure);
+    EXPECT_THROW(withProbe(probe, [&] { return CredentialService::update(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity); }), CommitFailure);
     EXPECT_TRUE(probe.commitFaultInjected);
     EXPECT_TRUE(probe.writePendingAtCommit);
-    expectCleanup(5, 2);
+    expectCleanup(0, 2);
     EXPECT_EQ(probe.stringsInGroup(1), 0u);
     EXPECT_TRUE(probe.copiesZeroedAtCommit);
+    reauthenticateAfterSafetyLock();
     expectFailedWithoutChanges(before);
     expectRetry(false);
 }
@@ -693,14 +748,15 @@ TEST_F(CredentialServiceMemoryTest, UpdateExceptionAfterWriteRollsBackWithoutCop
 // Same isolated, fictitious vault fixture; no production fault-injection API.
 class CredentialTransactionTest : public CredentialServiceMemoryTest {
 protected:
+    passwall::services::CredentialFailure failure{};
     bool run(int operation)
     {
         return withProbe(probe, [&] {
             if (operation == 0)
-                return CredentialService::add(path, dataKey, incoming, error);
+                return CredentialService::add(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity, &failure);
             if (operation == 1)
-                return CredentialService::update(path, dataKey, incoming, error);
-            return CredentialService::remove(path, dataKey, original.id, error);
+                return CredentialService::update(path, dataKey, incoming, error, passwall::services::BackupTriggerMode::Generational, &identity, &failure);
+            return CredentialService::remove(path, dataKey, original.id, error, passwall::services::BackupTriggerMode::Generational, &identity, &failure);
         });
     }
 
@@ -724,7 +780,7 @@ protected:
         // Ensure an entry remains even after the DELETE under test, so the
         // injected INSERT OR ... SELECT really hits a primary-key constraint.
         auto survivor = fictionalCredential(false);
-        ASSERT_TRUE(CredentialService::add(path, dataKey, survivor, error));
+        ASSERT_TRUE(CredentialService::add(path, dataKey, survivor, error, passwall::services::BackupTriggerMode::Generational, &identity));
         wipeTestCredential(survivor);
     }
 
@@ -736,7 +792,7 @@ protected:
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nullptr);
         std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> owner(database, sqlite3_close_v2);
         ASSERT_EQ(opened, SQLITE_OK);
-        ASSERT_TRUE(passwall::storage::configureSqliteConnection(database, error));
+        ASSERT_TRUE(passwall::storage::configureSqliteConnection(database, error, passwall::storage::SqliteConnectionProfile::ReadOnly));
         sqlite3_stmt* statement = nullptr;
         const int prepared = sqlite3_prepare_v2(database, "PRAGMA main.integrity_check;",
             -1, &statement, nullptr);
@@ -758,6 +814,33 @@ protected:
     }
 };
 
+TEST_F(CredentialTransactionTest, AllocationExceptionBeforeCommitRevokesKeyForEveryMutation)
+{
+    const auto before = persistentBytes();
+    for (int operation = 0; operation < 3; ++operation) {
+        SCOPED_TRACE(operation);
+        probe = MemoryProbe{};
+        probe.failAllocationAfterWrite = true;
+        const auto generation = CredentialService::currentCommitGeneration();
+        EXPECT_THROW(run(operation), std::bad_alloc);
+        EXPECT_TRUE(probe.allocationFailureInjected);
+        EXPECT_EQ(probe.realWriteResult, SQLITE_DONE);
+        EXPECT_EQ(probe.writeSteps, 1);
+        EXPECT_EQ(probe.commitCalls, 0);
+        EXPECT_EQ(probe.rollbackCalls, 0); // exception bypassed explicit rollback
+        EXPECT_TRUE(probe.activeAtClose);
+        EXPECT_EQ(failure, passwall::services::CredentialFailure::WriteUncertain);
+        EXPECT_EQ(CredentialService::currentCommitGeneration(), generation);
+        ASSERT_TRUE(dataKey.empty());
+        reauthenticateAfterSafetyLock();
+        ASSERT_FALSE(dataKey.empty());
+        expectClosedAndUnchanged(before);
+        expectIntegrity();
+        expectEntryCount(1);
+    }
+    expectRetry(false);
+}
+
 TEST_F(CredentialTransactionTest, BeginErrorPreservesExtendedCodeAndPublishesNothing)
 {
     const auto before = persistentBytes();
@@ -771,6 +854,7 @@ TEST_F(CredentialTransactionTest, BeginErrorPreservesExtendedCodeAndPublishesNot
         EXPECT_EQ(probe.rollbackCalls, 0);
         EXPECT_EQ(probe.commitCalls, 0);
         EXPECT_EQ(probe.writeSteps, 0);
+        EXPECT_EQ(failure, passwall::services::CredentialFailure::None);
         expectClosedAndUnchanged(before);
     }
     expectRetry(false);
@@ -784,6 +868,7 @@ TEST_F(CredentialTransactionTest, BeginSuccessWithoutWriteTransactionDoesNotReac
     EXPECT_NE(error.find("n'est pas confirmée"), std::string::npos);
     EXPECT_EQ(probe.writeSteps, 0);
     EXPECT_EQ(probe.commitCalls, 0);
+    EXPECT_EQ(failure, passwall::services::CredentialFailure::None);
     expectClosedAndUnchanged(before);
     expectRetry(true);
 }
@@ -808,6 +893,7 @@ TEST_F(CredentialTransactionTest, CommitErrorWithActiveTransactionConfirmsExplic
         EXPECT_EQ(probe.rollbackCalls, 1);
         EXPECT_EQ(probe.commitCalls, 1);
         EXPECT_FALSE(probe.activeAtClose);
+        EXPECT_EQ(failure, passwall::services::CredentialFailure::None);
         expectClosedAndUnchanged(before);
     }
     QObject::disconnect(connection);
@@ -829,6 +915,7 @@ TEST_F(CredentialTransactionTest, StatementFailurePreservesCodeAcrossFinalizatio
         EXPECT_NE(error.find("ROLLBACK explicite confirmé"), std::string::npos);
         EXPECT_EQ(probe.rollbackCalls, 1);
         EXPECT_EQ(probe.commitCalls, 0);
+        EXPECT_EQ(failure, passwall::services::CredentialFailure::None);
         expectClosedAndUnchanged(before);
     }
     expectRetry(false);
@@ -847,6 +934,7 @@ TEST_F(CredentialTransactionTest, SQLiteAutomaticRollbackBeforeCommitIsNotRepeat
         EXPECT_EQ(probe.rollbackCalls, 0);
         EXPECT_EQ(probe.commitCalls, 0);
         EXPECT_FALSE(probe.activeAtClose);
+        EXPECT_EQ(failure, passwall::services::CredentialFailure::None);
         expectClosedAndUnchanged(before);
     }
     expectRetry(false);
@@ -866,6 +954,8 @@ TEST_F(CredentialTransactionTest, SecondaryRollbackFailureDoesNotReplaceCommitCa
     EXPECT_EQ(error.find("ROLLBACK explicite confirmé"), std::string::npos);
     EXPECT_EQ(probe.rollbackCalls, 1);
     EXPECT_TRUE(probe.activeAtClose); // RAII close must still roll back the real write
+    EXPECT_EQ(failure, passwall::services::CredentialFailure::WriteUncertain);
+    reauthenticateAfterSafetyLock();
     expectClosedAndUnchanged(before);
     expectRetry(true);
 }
@@ -880,6 +970,8 @@ TEST_F(CredentialTransactionTest, RollbackOkWithoutConfirmedEndIsNotReportedAsSu
     EXPECT_NE(error.find("annulation non confirmée"), std::string::npos);
     EXPECT_EQ(error.find("ROLLBACK explicite confirmé"), std::string::npos);
     EXPECT_EQ(probe.rollbackCalls, 1);
+    EXPECT_EQ(failure, passwall::services::CredentialFailure::WriteUncertain);
+    reauthenticateAfterSafetyLock();
     expectClosedAndUnchanged(before);
     expectRetry(false);
 }
@@ -893,6 +985,8 @@ TEST_F(CredentialTransactionTest, UnknownStateUsesRaiiWithoutClaimingRollback)
     EXPECT_NE(error.find("État transactionnel non confirmé"), std::string::npos);
     EXPECT_EQ(probe.rollbackCalls, 0);
     EXPECT_TRUE(probe.activeAtClose);
+    EXPECT_EQ(failure, passwall::services::CredentialFailure::WriteUncertain);
+    reauthenticateAfterSafetyLock();
     expectClosedAndUnchanged(before);
     expectRetry(false);
 }
@@ -906,6 +1000,8 @@ TEST_F(CredentialTransactionTest, CommitErrorAfterTransactionEndedDoesNotAssertR
     EXPECT_NE(error.find("résultat persistant non confirmé"), std::string::npos);
     EXPECT_EQ(error.find("ROLLBACK explicite confirmé"), std::string::npos);
     EXPECT_EQ(probe.rollbackCalls, 0);
+    EXPECT_EQ(failure, passwall::services::CredentialFailure::WriteUncertain);
+    reauthenticateAfterSafetyLock();
     expectClosedAndUnchanged(before);
     expectRetry(true);
 }
@@ -921,6 +1017,8 @@ TEST_F(CredentialTransactionTest, AutocommitAfterCommitErrorIsNotProofOfRollback
     EXPECT_EQ(probe.commitCalls, 1); // no automatic retry
     EXPECT_TRUE(probe.closed);
     EXPECT_TRUE(sameCredential(incoming, sourceBefore)); // no generated id/version published
+    EXPECT_EQ(failure, passwall::services::CredentialFailure::WriteUncertain);
+    reauthenticateAfterSafetyLock();
     std::vector<passwall::models::CredentialSummary> summaries;
     ASSERT_TRUE(CredentialService::listSummaries(path, dataKey, summaries, error));
     EXPECT_EQ(summaries.size(), 2u); // deliberately committed before injecting the returned error
@@ -944,6 +1042,8 @@ TEST_F(CredentialTransactionTest, CommitOkWithUnknownStateDoesNotPublishIdOrRetr
     EXPECT_EQ(probe.commitCalls, 1);
     EXPECT_TRUE(probe.closed);
     EXPECT_TRUE(sameCredential(incoming, sourceBefore));
+    EXPECT_EQ(failure, passwall::services::CredentialFailure::WriteUncertain);
+    reauthenticateAfterSafetyLock();
     expectIntegrity();
     expectStored(original);
     expectEntryCount(2);
@@ -967,6 +1067,7 @@ TEST_F(CredentialTransactionTest, RealWriterContentionFailsBeginWithinConfigured
     EXPECT_GE(elapsed, std::chrono::milliseconds(2500));
     EXPECT_LT(elapsed, std::chrono::seconds(10));
     ASSERT_EQ(sqlite3_exec(blocker, "ROLLBACK;", nullptr, nullptr, nullptr), SQLITE_OK);
+    EXPECT_EQ(failure, passwall::services::CredentialFailure::None);
     expectClosedAndUnchanged(before);
     expectRetry(true);
 }
@@ -990,7 +1091,8 @@ TEST_F(CredentialTransactionTest, RealReaderContentionFailsCommitAndConfirmsRoll
     EXPECT_GE(elapsed, std::chrono::milliseconds(2500));
     EXPECT_LT(elapsed, std::chrono::seconds(10));
     ASSERT_EQ(sqlite3_exec(reader, "ROLLBACK;", nullptr, nullptr, nullptr), SQLITE_OK);
-    expectClosedAndUnchanged(before);
+    EXPECT_EQ(failure, passwall::services::CredentialFailure::None);
+        expectClosedAndUnchanged(before);
     expectRetry(false);
 }
 
@@ -1000,9 +1102,12 @@ protected:
     {
         // Bounded, fictitious data: force allocation of new SQLite pages, not
         // exhaustion of /tmp, the SD card or any real filesystem capacity.
-        incoming.password.assign(64 * 1024, 'p');
-        incoming.notes.assign(64 * 1024, 'n');
-        sourceBefore = incoming;
+        incoming.password.assign(256, 'p');
+        incoming.notes.clear();
+        for (int i = 0; i < 1024; ++i) incoming.notes += "\xF0\x9F\x94\x91";
+        incoming.url = "https://example.test/";
+        for (int i = 0; i < 2000; ++i) incoming.url += "\xF0\x9F\x94\x91";
+        sourceBefore = passwall::test::clone(incoming);
     }
 
     void expectRealFull(bool adding)
@@ -1020,6 +1125,7 @@ protected:
         EXPECT_EQ(probe.commitCalls, 0);
         EXPECT_EQ(probe.rollbackCalls, 0);
         EXPECT_FALSE(probe.activeAtClose);
+        EXPECT_EQ(failure, passwall::services::CredentialFailure::None);
         expectClosedAndUnchanged(before);
         expectIntegrity();
         expectEntryCount(1);
@@ -1061,8 +1167,8 @@ protected:
 
         // New connection, real SQLite recovery, then separate structural and
         // cryptographic checks. integrity_check alone cannot authenticate data.
+        expectStored(original); // production read path must recover the hot journal itself
         expectIntegrity();
-        expectStored(original);
         expectEntryCount(1);
         EXPECT_TRUE(persistentBytes() == before);
         EXPECT_FALSE(QFile::exists(QString::fromStdString(path + "-journal")));

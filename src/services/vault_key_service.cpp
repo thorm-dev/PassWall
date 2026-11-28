@@ -16,7 +16,6 @@ namespace {
 using core::CryptoEngine;
 using core::CryptoError;
 using core::EncryptedData;
-using core::Key;
 using core::SecureBuffer;
 
 constexpr std::array<unsigned char, 20> WrapPurpose = {
@@ -26,26 +25,32 @@ constexpr std::array<unsigned char, 20> WrapPurpose = {
 
 using AssociatedData = std::array<unsigned char, 40>;
 
-// Efface automatiquement une clé temporaire à la sortie de sa portée.
-class KeyWiper
+// Keep derived material inaccessible between operations, including the
+// potentially allocating construction of the encrypted envelope.
+CryptoError allocateKey(SecureBuffer& key)
 {
-public:
-    explicit KeyWiper(Key& key) noexcept
-        : key_(key)
-    {
+    try {
+        key = SecureBuffer(core::KeySize);
+    } catch (const core::MemoryProtectionError&) {
+        return CryptoError::MemoryProtectionFailed;
+    } catch (const std::bad_alloc&) {
+        return CryptoError::AllocationFailed;
     }
+    return key.seal() ? CryptoError::None : CryptoError::MemoryAccessProtectionFailed;
+}
 
-    ~KeyWiper() noexcept
-    {
-        sodium_memzero(key_.data(), key_.size());
-    }
-
-    KeyWiper(const KeyWiper&) = delete;
-    KeyWiper& operator=(const KeyWiper&) = delete;
-
-private:
-    Key& key_;
-};
+CryptoError deriveWrappingKey(std::span<const unsigned char> password,
+                              const VaultKeyMetadata& metadata, SecureBuffer& key)
+{
+    const auto allocated = allocateKey(key);
+    if (allocated != CryptoError::None) return allocated;
+    auto access = key.writeAccess();
+    if (!access) return CryptoError::MemoryAccessProtectionFailed;
+    const auto result = CryptoEngine::deriveKey(password, metadata.salt,
+        metadata.operationsLimit, metadata.memoryLimit,
+        std::span<unsigned char, core::KeySize>(access.bytes().data(), core::KeySize));
+    return access.finish() ? result : CryptoError::MemoryAccessProtectionFailed;
+}
 
 AssociatedData makeAssociatedData(const VaultKeyMetadata& metadata)
 {
@@ -93,6 +98,7 @@ CryptoError VaultKeyService::create(
     VaultKeyMetadata& metadata,
     SecureBuffer& dataKey)
 {
+    dataKey = SecureBuffer(0);
     metadata = VaultKeyMetadata{};
 
     if (masterPassword.empty() || masterPassword.data() == nullptr) {
@@ -104,11 +110,8 @@ CryptoError VaultKeyService::create(
     }
 
     VaultKeyMetadata candidate{};
-    Key wrappingKey{};
-    Key rawDataKey{};
-
-    KeyWiper wrappingKeyWiper(wrappingKey);
-    KeyWiper rawDataKeyWiper(rawDataKey);
+    SecureBuffer wrappingKey(0);
+    SecureBuffer candidateDataKey(0);
 
     randombytes_buf(candidate.vaultId.data(), candidate.vaultId.size());
     randombytes_buf(candidate.salt.data(), candidate.salt.size());
@@ -117,31 +120,35 @@ CryptoError VaultKeyService::create(
     candidate.memoryLimit = VaultArgon2Memory;
     candidate.formatVersion = VaultFormatVersion;
 
-    CryptoError result = CryptoEngine::deriveKey(
-        masterPassword,
-        candidate.salt,
-        candidate.operationsLimit,
-        candidate.memoryLimit,
-        wrappingKey);
-
+    CryptoError result = deriveWrappingKey(masterPassword, candidate, wrappingKey);
     if (result != CryptoError::None) {
         return result;
     }
 
-    if (!CryptoEngine::generateKey(rawDataKey)) {
-        return CryptoError::InitializationFailed;
+    result = allocateKey(candidateDataKey);
+    if (result != CryptoError::None) return result;
+    {
+        auto access = candidateDataKey.writeAccess();
+        if (!access) return CryptoError::MemoryAccessProtectionFailed;
+        const bool generated = CryptoEngine::generateKey(
+            std::span<unsigned char, core::KeySize>(access.bytes().data(), core::KeySize));
+        if (!access.finish()) return CryptoError::MemoryAccessProtectionFailed;
+        if (!generated) return CryptoError::InitializationFailed;
     }
 
     const AssociatedData associatedData = makeAssociatedData(candidate);
-
     EncryptedData encryptedDek{};
-
-    result = CryptoEngine::encrypt(
-        std::span<const unsigned char>(
-            rawDataKey.data(), rawDataKey.size()),
-        associatedData,
-        wrappingKey,
-        encryptedDek);
+    {
+        auto wrapping = wrappingKey.readAccess();
+        if (!wrapping) return CryptoError::MemoryAccessProtectionFailed;
+        auto raw = candidateDataKey.readAccess();
+        if (!raw) return CryptoError::MemoryAccessProtectionFailed;
+        result = CryptoEngine::encrypt(raw.bytes(), associatedData, wrapping.bytes(), encryptedDek);
+        const bool rawClosed = raw.finish();
+        const bool wrappingClosed = wrapping.finish();
+        if (!rawClosed || !wrappingClosed) return CryptoError::MemoryAccessProtectionFailed;
+    }
+    wrappingKey = SecureBuffer(0);
 
     if (result != CryptoError::None) {
         return result;
@@ -157,17 +164,6 @@ CryptoError VaultKeyService::create(
         encryptedDek.ciphertext.begin(),
         encryptedDek.ciphertext.end(),
         candidate.wrappedDek.begin());
-
-    SecureBuffer candidateDataKey(core::KeySize);
-
-    if (candidateDataKey.size() != core::KeySize) {
-        return CryptoError::AllocationFailed;
-    }
-
-    std::memcpy(
-        candidateDataKey.data(),
-        rawDataKey.data(),
-        rawDataKey.size());
 
     metadata = candidate;
     dataKey = std::move(candidateDataKey);
@@ -191,15 +187,8 @@ CryptoError VaultKeyService::unlock(
         return CryptoError::InitializationFailed;
     }
 
-    Key wrappingKey{};
-    KeyWiper wrappingKeyWiper(wrappingKey);
-
-    const CryptoError deriveResult = CryptoEngine::deriveKey(
-        masterPassword,
-        metadata.salt,
-        metadata.operationsLimit,
-        metadata.memoryLimit,
-        wrappingKey);
+    SecureBuffer wrappingKey(0);
+    const CryptoError deriveResult = deriveWrappingKey(masterPassword, metadata, wrappingKey);
 
     if (deriveResult != CryptoError::None) {
         return deriveResult;
@@ -220,11 +209,15 @@ CryptoError VaultKeyService::unlock(
 
     SecureBuffer decryptedDek(0);
 
-    const CryptoError decryptResult = CryptoEngine::decrypt(
-        encryptedDek,
-        associatedData,
-        wrappingKey,
-        decryptedDek);
+    CryptoError decryptResult;
+    {
+        auto access = wrappingKey.readAccess();
+        if (!access) return CryptoError::MemoryAccessProtectionFailed;
+        decryptResult = CryptoEngine::decrypt(encryptedDek, associatedData,
+                                               access.bytes(), decryptedDek);
+        if (!access.finish()) return CryptoError::MemoryAccessProtectionFailed;
+    }
+    wrappingKey = SecureBuffer(0);
 
     if (decryptResult != CryptoError::None) {
         return decryptResult;
@@ -234,6 +227,7 @@ CryptoError VaultKeyService::unlock(
         return CryptoError::AuthenticationFailed;
     }
 
+    if (!decryptedDek.seal()) return CryptoError::MemoryAccessProtectionFailed;
     dataKey = std::move(decryptedDek);
 
     return CryptoError::None;

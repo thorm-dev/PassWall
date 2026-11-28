@@ -50,6 +50,10 @@ extern "C" ssize_t __real_send(int, const void*, size_t, int);
 extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags) {
     namespace wire = passwall::services::restore_protocol;
     if (size == 5) lastType = static_cast<const unsigned char*>(data)[4];
+    // The strict refusal scenario must not even ask the parent for admission
+    // or signal readiness to receive the master password.
+    if (size == 5 && (lastType == wire::Probe || lastType == wire::Ready)
+        && qEnvironmentVariableIsSet("PW_RESTORE_TEST_FORBID_ADMISSION")) ::_exit(96);
     if (size == 5 && lastType == wire::Cleaned)
         for (const auto& a : allocated) if (a.data) ::_exit(92);
     const bool body = size > 5 && static_cast<const char*>(data)[0] == '{';

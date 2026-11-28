@@ -1,12 +1,14 @@
 
 #include "vault_storage.hpp"
 #include "storage/sqlite_connection_config.hpp"
+#include "storage/sqlite_file_checks.hpp"
 #include "storage/vault_operation_guard.hpp"
-#include "services/vault_preferences_store.hpp"
+#include "services/managed_backup_zone.hpp"
 
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -18,7 +20,9 @@ namespace {
 
 struct Database {
     VaultOperationGuard access;
+    VaultFilePin pin;
     sqlite3* handle = nullptr;
+    VaultCompanions companions = VaultCompanions::None;
 
     Database() = default;
     Database(const Database&) = delete;
@@ -65,14 +69,22 @@ struct CreatedFile {
     // including its journal; only our exclusively created file is unlinked.
     const std::string& path;
     bool active = false;
+    struct stat identity {};
+    VaultPathDescriptor pin;
+    const std::array<std::string, 3> companions;
 
-    explicit CreatedFile(const std::string& path) noexcept : path(path) {}
+    explicit CreatedFile(const std::string& path)
+        : path(path), companions{path + "-journal", path + "-wal", path + "-shm"} {}
     CreatedFile(const CreatedFile&) = delete;
     CreatedFile& operator=(const CreatedFile&) = delete;
     ~CreatedFile() noexcept
     {
-        if (active)
-            ::unlink(path.c_str());
+        if (!active) return;
+        for (const auto& companion : companions) {
+            struct stat info {};
+            if (::lstat(companion.c_str(), &info) == 0 || errno != ENOENT) return;
+        }
+        (void)unlinkOwnedVault(path.c_str(), identity);
     }
 };
 
@@ -94,21 +106,35 @@ bool openDatabase(
     Database& database,
     std::string& error,
     bool newlyCreated = false,
-    bool recoveryAdmissionConfirmed = false)
+    bool logicalRead = false, const struct stat* expected = nullptr, bool* invalidVault = nullptr)
 {
     if (!database.access.tryAccess(databasePath, error)) return false;
-    if (!recoveryAdmissionConfirmed
-        && !services::VaultPreferencesStore::checkRecoveryAccess(databasePath, error)) return false;
+    const bool managedRead = logicalRead && services::isManagedBackupZone(QString::fromStdString(databasePath));
+    const auto companions = managedRead || newlyCreated ? VaultCompanions::None : VaultCompanions::AllowRollbackJournal;
+    database.companions = companions;
+    if (!managedRead && !services::checkIndependentVaultDestination(databasePath, error)) return false;
+    if (!database.pin.open(databasePath, managedRead ? VaultFileMode::Readable : VaultFileMode::Writable, error)
+        || !database.pin.companions(companions, error)) return false;
+    if (expected && !samePhysicalFile(*expected, database.pin.identity()))
+        return fileCheckFailure(error, "Fichier créé substitué avant ouverture SQLite.");
+    if (managedRead && !services::checkManagedBackupRead(databasePath, error)) return false;
+    if (!database.access.matchesAccess(databasePath, error) || !database.pin.unchanged(error))
+        return fileCheckFailure(error, "Réservation ou identité du coffre devenue obsolète.");
     const int result = sqlite3_open_v2(
         databasePath.c_str(),
         &database.handle,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
+        (managedRead ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE) | SQLITE_OPEN_NOFOLLOW | SQLITE_OPEN_FULLMUTEX,
         nullptr);
 
     if (result == SQLITE_OK) {
-        return configureSqliteConnection(database.handle, error, newlyCreated);
+        return checkOpenedVault(database.handle, database.pin, managedRead, newlyCreated, companions, error)
+            && configureSqliteConnection(database.handle, error, newlyCreated
+                ? SqliteConnectionProfile::Creation
+                : logicalRead ? SqliteConnectionProfile::ReadOnly : SqliteConnectionProfile::ReadWrite, invalidVault)
+            && database.pin.unchanged(error);
     }
 
+    if (invalidVault && ((result & 0xff) == SQLITE_CORRUPT || (result & 0xff) == SQLITE_NOTADB)) *invalidVault = true;
     error = database.handle != nullptr
         ? sqlite3_errmsg(database.handle)
         : "Impossible d'ouvrir le fichier SQLite.";
@@ -130,7 +156,7 @@ bool isBlobOfSize(
 
 bool VaultStorage::createSchema(
     const std::string& databasePath,
-    std::string& error)
+    std::string& error, VaultFilePin* createdIdentity)
 {
     error.clear();
 
@@ -139,9 +165,10 @@ bool VaultStorage::createSchema(
         return false;
     }
 
+    if (!services::checkIndependentVaultDestination(databasePath, error)) return false;
     VaultOperationGuard access;
     if (!access.tryAccess(databasePath, error)) return false;
-    if (!services::VaultPreferencesStore::checkRecoveryAccess(databasePath, error)) return false;
+    if (!checkVaultCompanions(databasePath, VaultCompanions::None, error)) return false;
     CreatedFile createdFile(databasePath);
     const int fileDescriptor = ::open(
         databasePath.c_str(),
@@ -153,45 +180,47 @@ bool VaultStorage::createSchema(
         return false;
     }
 
-    createdFile.active = true;
-    if (::close(fileDescriptor) != 0) {
+    createdFile.active = ::fstat(fileDescriptor, &createdFile.identity) == 0;
+    createdFile.pin.replace(::open(databasePath.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+    struct stat pinned {};
+    const bool pinConfirmed = createdFile.pin.value >= 0
+        && ::fstat(createdFile.pin.value, &pinned) == 0
+        && samePhysicalFile(createdFile.identity, pinned);
+    if (!pinConfirmed) createdFile.active = false;
+    const int closed = ::close(fileDescriptor);
+    if (!createdFile.active || !pinConfirmed || closed != 0) {
         error = "Impossible de fermer le fichier nouvellement créé.";
         return false;
     }
 
     Database database;
 
-    if (!openDatabase(databasePath, database, error, true)) {
+    if (!openDatabase(databasePath, database, error, true, false, &createdFile.identity)) {
         return false;
     }
 
     bool success = execute(database.handle, "BEGIN IMMEDIATE;", error);
-
-    if (success) {
-        success = execute(database.handle, R"sql(
-            CREATE TABLE vault_metadata (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                vault_id BLOB NOT NULL UNIQUE CHECK (length(vault_id) = 16),
-                format_version INTEGER NOT NULL CHECK (format_version > 0),
-                salt BLOB NOT NULL CHECK (length(salt) = 16),
-                argon2_operations INTEGER NOT NULL CHECK (argon2_operations > 0),
-                argon2_memory INTEGER NOT NULL CHECK (argon2_memory > 0),
-                wrap_nonce BLOB NOT NULL CHECK (length(wrap_nonce) = 24),
-                wrapped_dek BLOB NOT NULL CHECK (length(wrapped_dek) = 48)
-            );
-
-            CREATE TABLE entries (
-                entry_id BLOB PRIMARY KEY CHECK (length(entry_id) = 16),
-                entry_version INTEGER NOT NULL CHECK (entry_version > 0),
-                nonce BLOB NOT NULL CHECK (length(nonce) = 24),
-                ciphertext BLOB NOT NULL CHECK (length(ciphertext) >= 16)
-            );
-        )sql", error);
+    if (success && (sqlite3_get_autocommit(database.handle) != 0
+        || sqlite3_txn_state(database.handle, "main") != SQLITE_TXN_WRITE)) {
+        error = "Début de transaction SQLite non confirmé.";
+        success = false;
     }
 
     if (success) {
-        success = execute(database.handle, "COMMIT;", error);
-    } else {
+        success = execute(database.handle, VaultMetadataSchema, error)
+            && execute(database.handle, VaultEntriesSchema, error)
+            && validateVaultSchema(database.handle, error);
+    }
+
+    if (success) {
+        success = database.pin.companions(VaultCompanions::AllowRollbackJournal, error) && execute(database.handle, "COMMIT;", error);
+        if (success && (sqlite3_get_autocommit(database.handle) == 0
+            || sqlite3_txn_state(database.handle, "main") != SQLITE_TXN_NONE)) {
+            error = "Fin de transaction SQLite non confirmée.";
+            success = false;
+        }
+    }
+    if (!success && sqlite3_get_autocommit(database.handle) == 0) {
         std::string rollbackError;
         execute(database.handle, "ROLLBACK;", rollbackError);
     }
@@ -207,6 +236,11 @@ bool VaultStorage::createSchema(
         return false;
     }
 
+    if (!database.pin.companions(VaultCompanions::None, error)) return false;
+    if (createdIdentity && (!createdIdentity->open(databasePath, VaultFileMode::Writable, error)
+        || !samePhysicalFile(createdFile.identity, createdIdentity->identity())
+        || !createdIdentity->companions(VaultCompanions::None, error)))
+        return fileCheckFailure(error, "Identité du coffre créé non confirmée.");
     createdFile.active = false;
     return true;
 }
@@ -214,7 +248,7 @@ bool VaultStorage::createSchema(
 bool VaultStorage::writeMetadata(
     const std::string& databasePath,
     const services::VaultKeyMetadata& metadata,
-    std::string& error)
+    std::string& error, const VaultFilePin* expectedCreatedIdentity)
 {
     error.clear();
 
@@ -238,11 +272,19 @@ bool VaultStorage::writeMetadata(
 
     Database database;
 
-    if (!openDatabase(databasePath, database, error)) {
+    if (expectedCreatedIdentity && !expectedCreatedIdentity->companions(VaultCompanions::None, error))
+        return false;
+    if (!openDatabase(databasePath, database, error, false, false,
+            expectedCreatedIdentity ? &expectedCreatedIdentity->identity() : nullptr)) {
         return false;
     }
 
     bool success = execute(database.handle, "BEGIN IMMEDIATE;", error);
+    if (success && (sqlite3_get_autocommit(database.handle) != 0
+        || sqlite3_txn_state(database.handle, "main") != SQLITE_TXN_WRITE)) {
+        error = "Début de transaction SQLite non confirmé.";
+        success = false;
+    }
     Statement statement;
 
     if (success) {
@@ -320,7 +362,12 @@ bool VaultStorage::writeMetadata(
     statement.finalize();
 
     if (success) {
-        success = execute(database.handle, "COMMIT;", error);
+        success = database.pin.companions(VaultCompanions::AllowRollbackJournal, error) && execute(database.handle, "COMMIT;", error);
+        if (success && (sqlite3_get_autocommit(database.handle) == 0
+            || sqlite3_txn_state(database.handle, "main") != SQLITE_TXN_NONE)) {
+            error = "Fin de transaction SQLite non confirmée.";
+            success = false;
+        }
     }
 
     if (!success) {
@@ -335,16 +382,17 @@ bool VaultStorage::writeMetadata(
         return false;
     }
 
-    return success;
+    return success && database.pin.unchanged(error)
+        && (!expectedCreatedIdentity || expectedCreatedIdentity->companions(VaultCompanions::None, error));
 }
 
 namespace {
 bool readMetadataImpl(
     const std::string& databasePath,
     services::VaultKeyMetadata& metadata,
-    std::string& error,
-    bool recoveryAdmissionConfirmed)
+    std::string& error, const VaultOperationGuard* admittedAccess = nullptr, bool* invalidVault = nullptr)
 {
+    if (invalidVault) *invalidVault = false;
     error.clear();
     metadata = services::VaultKeyMetadata{};
 
@@ -355,9 +403,11 @@ bool readMetadataImpl(
 
     Database database;
 
-    if (!openDatabase(databasePath, database, error, false, recoveryAdmissionConfirmed)) {
+    if (!openDatabase(databasePath, database, error, false, true, nullptr, invalidVault)) {
         return false;
     }
+    if (admittedAccess && !admittedAccess->matchesAccess(databasePath, error))
+        return fileCheckFailure(error, "Admission métier du coffre devenue obsolète.");
 
     Statement statement;
 
@@ -376,8 +426,9 @@ bool readMetadataImpl(
 
     bool success = true;
 
-    if (sqlite3_prepare_v2(
-            database.handle, sql, -1, &statement.handle, nullptr) != SQLITE_OK) {
+    const int prepared = sqlite3_prepare_v2(database.handle, sql, -1, &statement.handle, nullptr);
+    if (prepared != SQLITE_OK) {
+        if (invalidVault && ((prepared & 0xff) == SQLITE_CORRUPT || (prepared & 0xff) == SQLITE_NOTADB)) *invalidVault = true;
         error = sqlite3_errmsg(database.handle);
         success = false;
     }
@@ -388,6 +439,7 @@ bool readMetadataImpl(
         const int stepResult = sqlite3_step(statement.handle);
 
         if (stepResult != SQLITE_ROW) {
+            if (invalidVault && (stepResult == SQLITE_DONE || (stepResult & 0xff) == SQLITE_CORRUPT || (stepResult & 0xff) == SQLITE_NOTADB)) *invalidVault = true;
             error = stepResult == SQLITE_DONE
                 ? "Les métadonnées du coffre sont absentes."
                 : sqlite3_errmsg(database.handle);
@@ -418,6 +470,7 @@ bool readMetadataImpl(
             memory <= 0 ||
             static_cast<std::uint64_t>(memory) >
                 std::numeric_limits<std::size_t>::max()) {
+            if (invalidVault) *invalidVault = true;
             error = "Les métadonnées du coffre sont invalides ou corrompues.";
             success = false;
         } else {
@@ -467,6 +520,9 @@ bool readMetadataImpl(
         return false;
     }
 
+    if (!database.pin.companions(database.companions, error)) return false;
+    if (admittedAccess && !admittedAccess->matchesAccess(databasePath, error))
+        return fileCheckFailure(error, "Admission métier du coffre devenue obsolète.");
     metadata = candidate;
     return true;
 }
@@ -475,22 +531,24 @@ bool readMetadataImpl(
 bool VaultStorage::readMetadata(
     const std::string& databasePath,
     services::VaultKeyMetadata& metadata,
-    std::string& error)
+    std::string& error, bool* invalidVault)
 {
-    return readMetadataImpl(databasePath, metadata, error, false);
+    return readMetadataImpl(databasePath, metadata, error, nullptr, invalidVault);
 }
 
 bool VaultStorage::readMetadataAdmitted(
     const std::string& databasePath,
     const VaultOperationGuard& admittedAccess,
     services::VaultKeyMetadata& metadata,
-    std::string& error)
+    std::string& error, bool* invalidVault)
 {
+    if (invalidVault) *invalidVault = false;
+    metadata = {};
     if (!admittedAccess.matchesAccess(databasePath, error)) {
         if (error.empty()) error = "Admission métier du coffre absente ou obsolète.";
         return false;
     }
-    return readMetadataImpl(databasePath, metadata, error, true);
+    return readMetadataImpl(databasePath, metadata, error, &admittedAccess, invalidVault);
 }
 
 } // namespace passwall::storage

@@ -1,14 +1,22 @@
 // Compile-only probe. NEVER link these stand-in class definitions with the
 // real runtime classes (ODR). Their exact names exercise friendship boundaries.
 #include "services/restore_delegation.hpp"
+#include "storage/vault_operation_guard.hpp"
 #include <type_traits>
+#include <utility>
 
 namespace passwall::services {
 #define VERIFY_NO_ISSUER_ACCESS \
     template<class A> static constexpr bool CanReserve = requires(const VaultPreferencesStore& s, \
         const QString& id, std::function<bool()> check, QString& e) { A::reserve(s, id, check, e); }; \
     template<class A> static constexpr bool CanAcknowledge = requires(QString& e) { A::acknowledge({}, e); }; \
+    template<class A> static constexpr bool CanReserveUnreadable = requires(const VaultPhysicalFileIdentity& f, \
+        std::function<bool()> check, storage::VaultOperationGuard r, QString& e) { A::reserveUnreadablePrincipal(f, true, check, std::move(r), e); }; \
+    template<class A> static constexpr bool CanReserveReadable = requires(const VaultFileIdentity& f, \
+        std::function<bool()> check, storage::VaultOperationGuard r, QString& e) { A::reserveReadablePrincipal(f, true, check, std::move(r), e); }; \
+    static_assert(!CanReserveReadable<VaultReplacementAuthorization>); \
     static_assert(!CanReserve<VaultReplacementAuthorization>); \
+    static_assert(!CanReserveUnreadable<VaultReplacementAuthorization>); \
     static_assert(!CanAcknowledge<VaultReplacementAuthorization>);
 class RestoreWorker {
     VERIFY_NO_ISSUER_ACCESS

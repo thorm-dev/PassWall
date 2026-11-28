@@ -21,14 +21,6 @@ struct BackupResult {
     QString publishedPath;
 };
 
-struct AutomaticBackupContext { QString settingsFile, localId, attempt; };
-enum class RotationOutcome { Complete, Refused, Cancelled, Unknown };
-struct RotationResult {
-    RotationOutcome outcome = RotationOutcome::Unknown;
-    QString diagnostic;
-    int deleted = 0;
-};
-
 namespace backup_protocol {
 inline constexpr qsizetype requestLimit = 32768;
 inline constexpr qsizetype resultLimit = 4096;
@@ -104,9 +96,9 @@ inline QByteArray result(const BackupResult& value)
     }
     return QJsonDocument(object).toJson(QJsonDocument::Compact) + '\n';
 }
-inline bool parseResult(const QByteArray& bytes, BackupResult& value)
+inline bool parseResult(const QByteArray& bytes, BackupResult& value, qsizetype limit = resultLimit)
 {
-    if (bytes.isEmpty() || bytes.size() > resultLimit) return false;
+    if (bytes.isEmpty() || bytes.size() > limit) return false;
     QJsonParseError error;
     const auto document = QJsonDocument::fromJson(bytes, &error);
     const auto object = document.object();
@@ -136,58 +128,7 @@ inline bool parseResult(const QByteArray& bytes, BackupResult& value)
     return false;
 }
 
-inline QByteArray rotationRequest(const QString& source, const AutomaticBackupContext& context)
-{
-    return QJsonDocument(QJsonObject{{"v", 1}, {"source", source}, {"settings", context.settingsFile},
-        {"localId", context.localId}, {"attempt", context.attempt}}).toJson(QJsonDocument::Compact) + '\n';
-}
-inline bool parseRotationRequest(const QByteArray& bytes, QString& source, AutomaticBackupContext& context)
-{
-    if (bytes.size() > requestLimit) return false;
-    QJsonParseError error;
-    const auto doc = QJsonDocument::fromJson(bytes, &error);
-    const auto o = doc.object();
-    if (error.error != QJsonParseError::NoError || !doc.isObject() || o.size() != 5 || o["v"] != QJsonValue(1)
-        || !o["source"].isString() || !o["settings"].isString()
-        || !o["localId"].isString() || !o["attempt"].isString()) return false;
-    source = o["source"].toString();
-    context = {o["settings"].toString(), o["localId"].toString(), o["attempt"].toString()};
-    return validPath(source) && QDir::cleanPath(source) == source
-        && validPath(context.settingsFile) && QDir::cleanPath(context.settingsFile) == context.settingsFile;
-}
-inline QByteArray rotationResult(const RotationResult& r)
-{
-    QString state = "unknown";
-    switch (r.outcome) {
-    case RotationOutcome::Complete: state = "complete"; break;
-    case RotationOutcome::Refused: state = "refused"; break;
-    case RotationOutcome::Cancelled: state = "cancelled"; break;
-    case RotationOutcome::Unknown: break;
-    }
-    return QJsonDocument(QJsonObject{{"v", 1}, {"operation", "rotation"}, {"outcome", state},
-        {"diagnostic", r.diagnostic.left(1024)}, {"deleted", r.deleted}}).toJson(QJsonDocument::Compact) + '\n';
-}
-inline bool parseRotationResult(const QByteArray& bytes, RotationResult& r)
-{
-    if (bytes.isEmpty() || bytes.size() > resultLimit) return false;
-    QJsonParseError error;
-    const auto doc = QJsonDocument::fromJson(bytes, &error);
-    const auto o = doc.object();
-    if (error.error != QJsonParseError::NoError || !doc.isObject() || o.size() != 5
-        || o["v"] != QJsonValue(1) || o["operation"] != "rotation" || !o["diagnostic"].isString()
-        || o["diagnostic"].toString().size() > 1024 || !o["deleted"].isDouble()
-        || o["deleted"].toInt(-1) < 0 || o["deleted"] != QJsonValue(o["deleted"].toInt())) return false;
-    for (auto state : {RotationOutcome::Complete, RotationOutcome::Refused, RotationOutcome::Cancelled, RotationOutcome::Unknown}) {
-        const auto text = state == RotationOutcome::Complete ? "complete" :
-            state == RotationOutcome::Refused ? "refused" : state == RotationOutcome::Cancelled ? "cancelled" : "unknown";
-        if (o["outcome"] == text) {
-            r = {state, o["diagnostic"].toString(), o["deleted"].toInt()}; return true;
-        }
-    }
-    return false;
-}
 } // namespace backup_protocol
 } // namespace passwall::services
 
 Q_DECLARE_METATYPE(passwall::services::BackupResult)
-Q_DECLARE_METATYPE(passwall::services::RotationResult)

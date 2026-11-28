@@ -25,7 +25,7 @@ struct GenerationalBackupRotationResult {
 // Owner-thread bridge between a genuinely settled generational publication
 // and the synchronous destructive service. It owns a volatile FIFO, executes
 // one rotation at a time off-thread and never changes the backup result.
-// Production does not instantiate this component while Historical is active.
+// Shared by the application and its integration tests.
 class GenerationalBackupRotationController final : public QObject {
     Q_OBJECT
 public:

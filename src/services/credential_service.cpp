@@ -1,11 +1,14 @@
 
 #include "services/credential_service.hpp"
+#include "services/credential_transaction_internal.hpp"
 #include "storage/vault_operation_guard.hpp"
 
 #include "services/vault_key_service.hpp"
 #include "services/vault_preferences_store.hpp"
+#include "services/managed_backup_zone.hpp"
 #include "storage/vault_storage.hpp"
 #include "storage/sqlite_connection_config.hpp"
+#include "storage/sqlite_file_checks.hpp"
 
 #include <sqlite3.h>
 #include <sodium.h>
@@ -15,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <span>
 #include <string>
@@ -24,6 +28,7 @@
 
 namespace passwall::services {
 namespace {
+using namespace credential_internal;
 
 using models::Credential;
 using models::CredentialSummary;
@@ -45,13 +50,7 @@ void wipeString(std::string& value) noexcept
 
 void wipeCredential(Credential& credential) noexcept
 {
-    wipeString(credential.title);
-    wipeString(credential.url);
-    wipeString(credential.username);
-    wipeString(credential.password);
-    wipeString(credential.notes);
-    sodium_memzero(credential.id.data(), credential.id.size());
-    credential.version = 0;
+    credential.clear();
 }
 
 class CredentialWiper final {
@@ -94,8 +93,10 @@ private:
 constexpr std::uint32_t EntryFormatVersion = 1;
 constexpr std::size_t FieldCount = 5;
 constexpr std::size_t HeaderSize = 4 + FieldCount * 4;
-constexpr std::size_t MaxFieldSize = 1024 * 1024;
-constexpr std::size_t MaxPlaintextSize = 5 * 1024 * 1024;
+namespace limits = models::credential_limits;
+constexpr std::size_t MaxPlaintextSize = limits::MaxPlaintext;
+static_assert(HeaderSize == 24 && FieldCount == limits::FieldCharacters.size());
+static_assert(MaxPlaintextSize + core::AuthenticationTagSize == limits::MaxCiphertext);
 constexpr std::size_t AadSize = 52;
 
 constexpr std::array<unsigned char, 4> Magic = {
@@ -105,22 +106,6 @@ constexpr std::array<unsigned char, 4> Magic = {
 constexpr std::array<unsigned char, 16> EntryPurpose = {
     'P', 'W', '-', 'E', 'N', 'T', 'R', 'Y',
     '-', 'E', 'N', 'C', '-', 'v', '1', 0
-};
-
-struct Database {
-    storage::VaultOperationGuard access;
-    sqlite3* handle = nullptr;
-
-    ~Database()
-    {
-        if (handle != nullptr) {
-            sqlite3_close_v2(handle);
-        }
-    }
-
-    Database() = default;
-    Database(const Database&) = delete;
-    Database& operator=(const Database&) = delete;
 };
 
 struct Statement {
@@ -138,123 +123,22 @@ struct Statement {
     Statement& operator=(const Statement&) = delete;
 };
 
-struct SqlFailure {
-    int primary;
-    int extended;
-    bool extendedConfirmed;
-};
-
-SqlFailure captureSqlFailure(sqlite3* database, int result) noexcept
-{
-    // Save immediately: finalize(), ROLLBACK and even subsequent API calls
-    // may replace the connection's last error. A returned extended code also
-    // remains usable if the connection has no matching diagnostic (e.g. MISUSE).
-    const int extended = sqlite3_extended_errcode(database);
-    const int primary = result & 0xff;
-    const bool matching = (extended & 0xff) == primary;
-    return {primary, matching ? extended : result, matching || result > 0xff};
-}
-
-std::string describeSqlFailure(const SqlFailure& failure)
-{
-    // errstr(), unlike errmsg(), cannot include trigger text, bound values,
-    // SQL fragments or other database-controlled content.
-    const char* reason = sqlite3_errstr(failure.primary);
-    return std::string(reason != nullptr ? reason : "erreur SQLite")
-        + " [SQLite primaire=" + std::to_string(failure.primary)
-        + ", étendu=" + std::to_string(failure.extended)
-        + (failure.extendedConfirmed ? "]." : ", détail étendu non confirmé].");
-}
-
-bool sqlError(sqlite3* database, int result, const char* operation, std::string& error)
-{
-    const auto failure = captureSqlFailure(database, result);
-    error = std::string(operation) + " : " + describeSqlFailure(failure);
-    return false;
-}
-
-bool openDatabase(
-    const std::string& path,
-    Database& database,
-    std::string& error,
-    bool recoveryAdmissionConfirmed = false)
-{
-    if (path.empty()) {
-        error = "Le chemin du coffre est vide.";
-        return false;
-    }
-
-    if (!database.access.tryAccess(path, error)) return false;
-    if (!recoveryAdmissionConfirmed
-        && !VaultPreferencesStore::checkRecoveryAccess(path, error)) return false;
-    const int result = sqlite3_open_v2(
-        path.c_str(),
-        &database.handle,
-        SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX,
-        nullptr);
-
-    if (result != SQLITE_OK) {
-        error = database.handle != nullptr
-            ? sqlite3_errmsg(database.handle)
-            : "Impossible d'ouvrir le coffre SQLite.";
-        return false;
-    }
-
-    return storage::configureSqliteConnection(database.handle, error);
-}
-
 bool prepare(
     sqlite3* database,
     const char* sql,
     Statement& statement,
-    std::string& error)
+    std::string& error, CredentialFailure* failure = nullptr)
 {
     const int result = sqlite3_prepare_v2(database, sql, -1, &statement.handle, nullptr);
     if (result != SQLITE_OK)
-        return sqlError(database, result, "Préparation SQL", error);
+        return sqlError(database, result, "Préparation SQL", error, failure);
 
     return true;
 }
 
 bool validKey(const SecureBuffer& key)
 {
-    return key.data() != nullptr && key.size() == core::KeySize;
-}
-
-bool validField(const std::string& field)
-{
-    return field.size() <= MaxFieldSize;
-}
-
-bool validCredentialFieldSizes(const Credential& credential)
-{
-    return validField(credential.title)
-        && validField(credential.url)
-        && validField(credential.username)
-        && validField(credential.password)
-        && validField(credential.notes);
-}
-
-bool containsNonWhitespace(std::string_view value) noexcept
-{
-    // Propriété Unicode White_Space, encodée en UTF-8. Comparaison par vues :
-    // pas de copie des champs, d'allocation, de locale ou de normalisation.
-    constexpr std::string_view whitespace[] = {
-        " ", "\t", "\n", "\v", "\f", "\r", "\xC2\x85", "\xC2\xA0",
-        "\xE1\x9A\x80", "\xE2\x80\x80", "\xE2\x80\x81", "\xE2\x80\x82",
-        "\xE2\x80\x83", "\xE2\x80\x84", "\xE2\x80\x85", "\xE2\x80\x86",
-        "\xE2\x80\x87", "\xE2\x80\x88", "\xE2\x80\x89", "\xE2\x80\x8A",
-        "\xE2\x80\xA8", "\xE2\x80\xA9", "\xE2\x80\xAF", "\xE2\x81\x9F",
-        "\xE3\x80\x80"
-    };
-    while (!value.empty()) {
-        const auto match = std::find_if(std::begin(whitespace), std::end(whitespace),
-            [value](std::string_view space) { return value.starts_with(space); });
-        if (match == std::end(whitespace))
-            return true;
-        value.remove_prefix(match->size());
-    }
-    return false;
+    return key.size() == core::KeySize;
 }
 
 void writeU32(unsigned char* destination, std::uint32_t value)
@@ -308,29 +192,23 @@ bool serialize(
         return false;
     }
 
-    const std::array<const std::string*, FieldCount> fields = {
-        &credential.title,
-        &credential.url,
-        &credential.username,
-        &credential.password,
-        &credential.notes
-    };
+    const auto fields = credential.views();
 
     std::size_t totalSize = HeaderSize;
 
-    for (const auto* field : fields) {
-        if (field->size() >
+    for (const auto field : fields) {
+        if (field.size() >
             std::numeric_limits<std::uint32_t>::max()) {
             error = "Un champ est trop volumineux.";
             return false;
         }
 
-        if (totalSize > MaxPlaintextSize - field->size()) {
+        if (totalSize > MaxPlaintextSize - field.size()) {
             error = "L'identifiant est trop volumineux.";
             return false;
         }
 
-        totalSize += field->size();
+        totalSize += field.size();
     }
 
     if (totalSize > MaxPlaintextSize) {
@@ -340,6 +218,9 @@ bool serialize(
 
     try {
         plaintext = SecureBuffer(totalSize);
+    } catch (const core::MemoryProtectionError&) {
+        error = "Le système refuse de verrouiller la mémoire sensible. Vérifiez la limite de mémoire verrouillable.";
+        return false;
     } catch (...) {
         error = "Impossible d'allouer la mémoire sécurisée.";
         return false;
@@ -350,39 +231,41 @@ bool serialize(
     std::copy(Magic.begin(), Magic.end(), output);
     std::size_t offset = 4;
 
-    for (const auto* field : fields) {
+    for (const auto field : fields) {
         writeU32(
             output + offset,
-            static_cast<std::uint32_t>(field->size()));
+            static_cast<std::uint32_t>(field.size()));
         offset += 4;
     }
 
-    for (const auto* field : fields) {
-        if (!field->empty()) {
+    for (const auto field : fields) {
+        if (!field.empty()) {
             std::memcpy(
                 output + offset,
-                field->data(),
-                field->size());
+                field.data(),
+                field.size());
         }
 
-        offset += field->size();
+        offset += field.size();
     }
 
     return true;
 }
 
 bool deserialize(
-    std::span<const unsigned char> plaintext,
+    SecureBuffer& buffer,
     const EntryId& entryId,
     Credential& credential,
-    std::string& error)
+    std::string& error, CredentialFailure* failure = nullptr)
 {
+    const std::span<const unsigned char> plaintext(buffer.data(), buffer.size());
     if (plaintext.size() < HeaderSize ||
         plaintext.size() > MaxPlaintextSize ||
         !std::equal(
             Magic.begin(),
             Magic.end(),
             plaintext.begin())) {
+        markUnsafe(failure);
         error = "Le contenu déchiffré est invalide.";
         return false;
     }
@@ -395,8 +278,9 @@ bool deserialize(
         lengths[i] = readU32(plaintext.data() + offset);
         offset += 4;
 
-        if (lengths[i] > MaxFieldSize ||
+        if (lengths[i] > 4 * limits::FieldCharacters[i] ||
             payloadSize > MaxPlaintextSize - lengths[i]) {
+            markUnsafe(failure);
             error = "Les longueurs des champs sont invalides.";
             return false;
         }
@@ -405,6 +289,7 @@ bool deserialize(
     }
 
     if (HeaderSize + payloadSize != plaintext.size()) {
+        markUnsafe(failure);
         error = "La structure de l'identifiant est invalide.";
         return false;
     }
@@ -414,29 +299,12 @@ bool deserialize(
     candidate.id = entryId;
     candidate.version = EntryFormatVersion;
 
-    std::array<std::string*, FieldCount> fields = {
-        &candidate.title,
-        &candidate.url,
-        &candidate.username,
-        &candidate.password,
-        &candidate.notes
-    };
+    candidate.adoptPlaintext(std::move(buffer), HeaderSize, lengths);
 
-    offset = HeaderSize;
-
-    try {
-        for (std::size_t i = 0; i < FieldCount; ++i) {
-            fields[i]->assign(
-                reinterpret_cast<const char*>(plaintext.data() + offset),
-                lengths[i]);
-
-            offset += lengths[i];
-        }
-    } catch (...) {
-        error = "Impossible de reconstruire l'identifiant en mémoire.";
+    if (!CredentialService::validate(candidate, error)) {
+        markUnsafe(failure);
         return false;
     }
-
     wipeCredential(credential);
     credential = std::move(candidate);
     return true;
@@ -461,12 +329,23 @@ bool bindEntryId(
     return true;
 }
 
+bool keyProtectionFailure(std::string& error, CredentialFailure* failure) noexcept
+{
+    if (failure && *failure == CredentialFailure::None) *failure = CredentialFailure::MemoryProtectionLost;
+    // The security outcome must survive even a failed diagnostic allocation.
+    try {
+        error = "La protection de la clé en mémoire a échoué. Déverrouillez à nouveau le coffre après avoir vérifié le système.";
+    } catch (...) { error.clear(); }
+    return false;
+}
+
 bool encryptCredential(
     const services::VaultKeyMetadata& metadata,
     const SecureBuffer& dataKey,
     const Credential& credential,
+    const EntryId& entryId,
     EncryptedData& encrypted,
-    std::string& error)
+    std::string& error, CredentialFailure* failure)
 {
     SecureBuffer plaintext(0);
 
@@ -474,17 +353,21 @@ bool encryptCredential(
         return false;
     }
 
-    const auto aad = makeAssociatedData(metadata, credential.id);
+    const auto aad = makeAssociatedData(metadata, entryId);
 
-    const auto keySpan = std::span<const unsigned char>(
-        dataKey.data(), dataKey.size());
+    auto access = dataKey.readAccess();
+    if (!access) return keyProtectionFailure(error, failure);
 
     const CryptoError result = CryptoEngine::encrypt(
         std::span<const unsigned char>(
             plaintext.data(), plaintext.size()),
         std::span<const unsigned char>(aad.data(), aad.size()),
-        keySpan,
+        access.bytes(),
         encrypted);
+    if (!access.finish()) {
+        encrypted = EncryptedData{};
+        return keyProtectionFailure(error, failure);
+    }
 
     if (result != CryptoError::None) {
         error = "Le chiffrement de l'identifiant a échoué.";
@@ -501,9 +384,10 @@ bool decryptCredential(
     std::uint32_t version,
     const EncryptedData& encrypted,
     Credential& credential,
-    std::string& error)
+    std::string& error, CredentialFailure* failure = nullptr, bool* memoryProtectionFailed = nullptr)
 {
     if (version != EntryFormatVersion) {
+        markUnsafe(failure);
         error = "La version de cet identifiant n'est pas prise en charge.";
         return false;
     }
@@ -512,27 +396,37 @@ bool decryptCredential(
 
     SecureBuffer plaintext(0);
 
-    const auto keySpan = std::span<const unsigned char>(
-        dataKey.data(), dataKey.size());
+    auto access = dataKey.readAccess();
+    if (!access) return keyProtectionFailure(error, failure);
 
     const CryptoError result = CryptoEngine::decrypt(
         encrypted,
         std::span<const unsigned char>(aad.data(), aad.size()),
-        keySpan,
+        access.bytes(),
         plaintext);
+    if (!access.finish()) return keyProtectionFailure(error, failure);
 
+    if (result == CryptoError::MemoryProtectionFailed) {
+        if (memoryProtectionFailed) *memoryProtectionFailed = true;
+        error = "Le système refuse de verrouiller la mémoire sensible. Vérifiez la limite de mémoire verrouillable.";
+        return false;
+    }
+    if (result == CryptoError::AllocationFailed) {
+        error = "Impossible d'allouer la mémoire sécurisée.";
+        return false;
+    }
     if (result != CryptoError::None) {
+        if (result == CryptoError::AuthenticationFailed || result == CryptoError::InvalidInput) markUnsafe(failure);
         error = "Impossible d'authentifier l'identifiant. "
                 "La clé est incorrecte ou les données ont été modifiées.";
         return false;
     }
 
     return deserialize(
-        std::span<const unsigned char>(
-            plaintext.data(), plaintext.size()),
+        plaintext,
         entryId,
         credential,
-        error);
+        error, failure);
 }
 
 bool readEntry(
@@ -541,7 +435,7 @@ bool readEntry(
     const SecureBuffer& dataKey,
     const EntryId& entryId,
     Credential& credential,
-    std::string& error)
+    std::string& error, CredentialFailure* failure = nullptr, bool* memoryProtectionFailed = nullptr)
 {
     Statement statement;
 
@@ -550,7 +444,7 @@ bool readEntry(
             "SELECT entry_version, nonce, ciphertext "
             "FROM entries WHERE entry_id = ?;",
             statement,
-            error)) {
+            error, failure)) {
         return false;
     }
 
@@ -561,8 +455,10 @@ bool readEntry(
     const int result = sqlite3_step(statement.handle);
 
     if (result != SQLITE_ROW) {
-        if (result != SQLITE_DONE)
-            return sqlError(database, result, "Lecture de l'identifiant", error);
+        if (result != SQLITE_DONE) {
+            if ((result & 0xff) == SQLITE_TOOBIG) markUnsafe(failure);
+            return sqlError(database, result, "Lecture de l'identifiant", error, failure);
+        }
         error = "Cet identifiant n'existe pas.";
         return false;
     }
@@ -570,6 +466,7 @@ bool readEntry(
     if (sqlite3_column_type(statement.handle, 0) != SQLITE_INTEGER ||
         sqlite3_column_type(statement.handle, 1) != SQLITE_BLOB ||
         sqlite3_column_type(statement.handle, 2) != SQLITE_BLOB) {
+        markUnsafe(failure);
         error = "L'enregistrement SQLite est invalide.";
         return false;
     }
@@ -583,9 +480,13 @@ bool readEntry(
     if (storedVersion <= 0 ||
         storedVersion > std::numeric_limits<std::uint32_t>::max() ||
         nonceSize != static_cast<int>(core::NonceSize) ||
-        ciphertextSize < static_cast<int>(core::AuthenticationTagSize) ||
-        ciphertextSize > static_cast<int>(
-            MaxPlaintextSize + core::AuthenticationTagSize)) {
+        ciphertextSize < static_cast<int>(limits::MinCiphertext) ||
+        ciphertextSize > static_cast<int>(limits::MaxCiphertext) ||
+        sqlite3_column_blob(statement.handle, 1) == nullptr ||
+        sqlite3_column_blob(statement.handle, 2) == nullptr) {
+        if (sqlite3_errcode(database) == SQLITE_NOMEM)
+            return sqlError(database, SQLITE_NOMEM, "Lecture de l'identifiant", error, failure);
+        markUnsafe(failure);
         error = "L'enregistrement SQLite est corrompu.";
         return false;
     }
@@ -618,14 +519,14 @@ bool readEntry(
         static_cast<std::uint32_t>(storedVersion),
         encrypted,
         credential,
-        error);
+        error, failure, memoryProtectionFailed);
 }
 
 bool insertEncrypted(
     sqlite3* database,
-    const Credential& credential,
+    const EntryId& entryId,
     const EncryptedData& encrypted,
-    std::string& error)
+    std::string& error, CredentialFailure* failure = nullptr)
 {
     Statement statement;
 
@@ -635,12 +536,12 @@ bool insertEncrypted(
             "(entry_id, entry_version, nonce, ciphertext) "
             "VALUES (?, ?, ?, ?);",
             statement,
-            error)) {
+            error, failure)) {
         return false;
     }
 
     if (!bindEntryId(
-            statement.handle, 1, credential.id, database, error)) {
+            statement.handle, 1, entryId, database, error)) {
         return false;
     }
 
@@ -659,111 +560,12 @@ bool insertEncrypted(
             encrypted.ciphertext.data(),
             static_cast<int>(encrypted.ciphertext.size()),
             SQLITE_TRANSIENT)) != SQLITE_OK)
-        return sqlError(database, result, "Liaison pour INSERT", error);
+        return sqlError(database, result, "Liaison pour INSERT", error, failure);
 
     result = sqlite3_step(statement.handle);
     if (result != SQLITE_DONE)
-        return sqlError(database, result, "INSERT", error);
+        return sqlError(database, result, "INSERT", error, failure);
 
-    return true;
-}
-
-struct TransactionState {
-    bool autocommit;
-    int main;
-
-    bool ended() const noexcept { return autocommit && main == SQLITE_TXN_NONE; }
-    bool active() const noexcept
-    {
-        return !autocommit && main >= SQLITE_TXN_NONE && main <= SQLITE_TXN_WRITE;
-    }
-};
-
-TransactionState transactionState(sqlite3* database) noexcept
-{
-    const bool autocommit = sqlite3_get_autocommit(database) != 0;
-    return {autocommit, sqlite3_txn_state(database, "main")};
-}
-
-std::string describeState(const TransactionState& state)
-{
-    const char* name = state.main == SQLITE_TXN_NONE ? "NONE"
-        : state.main == SQLITE_TXN_READ ? "READ"
-        : state.main == SQLITE_TXN_WRITE ? "WRITE" : "inconnu";
-    return std::string("autocommit=") + (state.autocommit ? "1" : "0") + ", main=" + name;
-}
-
-void rollback(sqlite3* database, const char* operation, std::string& error,
-              bool commitAttempted = false)
-{
-    // The initial cause/code is already saved in error, before any cleanup.
-    error.insert(0, std::string(operation) + " : ");
-    const auto before = transactionState(database);
-    if (before.ended()) {
-        error += commitAttempted
-            ? " Après échec de COMMIT : aucune transaction active ; résultat persistant non confirmé."
-            : " Annulation automatique observée avant COMMIT ; aucune transaction active.";
-        return;
-    }
-    if (!before.active()) {
-        error += " État transactionnel non confirmé (" + describeState(before)
-            + ") ; aucun rollback annoncé. Fermeture par RAII.";
-        return;
-    }
-
-    const int result = sqlite3_exec(database, "ROLLBACK;", nullptr, nullptr, nullptr);
-    // Capture cleanup's own error BEFORE inspecting the post-rollback state.
-    const auto cleanupFailure = result == SQLITE_OK ? SqlFailure{0, 0, true}
-                                                  : captureSqlFailure(database, result);
-    const auto after = transactionState(database);
-    error += " Transaction encore active avant nettoyage (" + describeState(before) + ").";
-    if (result == SQLITE_OK && after.ended()) {
-        error += " ROLLBACK explicite confirmé par SQLite.";
-    } else {
-        error += result == SQLITE_OK ? " ROLLBACK a retourné SQLITE_OK, mais"
-            : " Échec secondaire de ROLLBACK : " + describeSqlFailure(cleanupFailure);
-        error += " annulation non confirmée (" + describeState(after) + "). Fermeture par RAII.";
-    }
-}
-
-bool beginTransaction(sqlite3* database, const char* operation, std::string& error)
-{
-    const int result = sqlite3_exec(database, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
-    if (result != SQLITE_OK) {
-        sqlError(database, result, "BEGIN IMMEDIATE", error);
-        const auto state = transactionState(database);
-        if (state.ended()) {
-            error.insert(0, std::string(operation) + " : ");
-            error += " BEGIN refusé ; aucune transaction active observée.";
-        } else {
-            rollback(database, operation, error);
-        }
-        return false;
-    }
-    const auto state = transactionState(database);
-    if (state.autocommit || state.main != SQLITE_TXN_WRITE) {
-        error = std::string(operation) + " : BEGIN IMMEDIATE a retourné SQLITE_OK, mais la transaction "
-            "d'écriture n'est pas confirmée (" + describeState(state) + "). Fermeture par RAII.";
-        return false;
-    }
-    return true;
-}
-
-bool commit(sqlite3* database, const char* operation, std::string& error)
-{
-    const int result = sqlite3_exec(database, "COMMIT;", nullptr, nullptr, nullptr);
-    if (result != SQLITE_OK) {
-        sqlError(database, result, "COMMIT", error);
-        rollback(database, operation, error, true);
-        return false;
-    }
-    const auto state = transactionState(database);
-    if (!state.ended()) {
-        error = std::string(operation) + " : COMMIT a retourné SQLITE_OK, mais la fin de transaction "
-            "n'est pas confirmée (" + describeState(state)
-            + "). Résultat persistant non confirmé. Fermeture par RAII.";
-        return false;
-    }
     return true;
 }
 
@@ -771,40 +573,70 @@ bool loadMetadata(
     const std::string& databasePath,
     services::VaultKeyMetadata& metadata,
     std::string& error,
-    const storage::VaultOperationGuard* admittedAccess = nullptr)
+    const storage::VaultOperationGuard* admittedAccess = nullptr, CredentialFailure* failure = nullptr)
 {
-    if (admittedAccess)
-        return storage::VaultStorage::readMetadataAdmitted(
-            databasePath, *admittedAccess, metadata, error);
-    return storage::VaultStorage::readMetadata(
-        databasePath, metadata, error);
+    bool invalid = false;
+    const bool success = admittedAccess
+        ? storage::VaultStorage::readMetadataAdmitted(databasePath, *admittedAccess, metadata, error, &invalid)
+        : storage::VaultStorage::readMetadata(databasePath, metadata, error, &invalid);
+    if (invalid) markUnsafe(failure);
+    return success;
+}
+
+// Keep the same physical file and the ordinary cooperative access live across
+// the metadata read and the second SQLite connection used for entry reads.
+bool loadReadMetadata(const std::string& path, storage::VaultOperationGuard& access,
+    storage::VaultFilePin& pin, VaultKeyMetadata& metadata, std::string& error, CredentialFailure* failure = nullptr)
+{
+    const bool managedRead = isManagedBackupZone(QString::fromStdString(path));
+    return access.tryAccess(path, error)
+        && pin.open(path, managedRead ? storage::VaultFileMode::Readable : storage::VaultFileMode::Writable, error)
+        && loadMetadata(path, metadata, error, &access, failure)
+        && pin.unchanged(error);
 }
 
 bool prepareMutation(const std::string& path, storage::VaultOperationGuard& access,
-                     std::string& error, BackupTriggerMode triggerMode)
+                     std::string& error, BackupTriggerMode triggerMode,
+                     const VaultFileIdentity* expectedIdentity)
 {
+    if (!checkIndependentVaultMutation(path, error)) return false;
     QString failure;
     const VaultPreferencesStore store;
     bool admitted = false;
     switch (triggerMode) {
-    case BackupTriggerMode::Historical:
-        admitted = store.prepareMutation(QString::fromStdString(path), access, failure);
-        break;
     case BackupTriggerMode::Generational:
         admitted = store.admitGenerationalMutation(
-            QString::fromStdString(path), access, failure);
+            QString::fromStdString(path), access, failure, expectedIdentity);
         break;
     default:
         failure = QStringLiteral("Politique de sauvegarde inconnue.");
         break;
     }
     if (admitted) return true;
-    const char* context = triggerMode == BackupTriggerMode::Historical
-        ? "suivi des sauvegardes"
-        : "admission du coffre";
-    error = std::string("Modification refusée (") + context + ") : "
+    error = std::string("Modification refusée (admission du coffre) : ")
         + failure.toStdString();
     return false;
+}
+
+// The session identity is not a key or an authorization on its own. Compare
+// the observed lineage and revalidate the live cooperative guard before SQL
+// writes, in addition to the physical mutation admission.
+bool verifyMutationSession(const std::string& path, const VaultFileIdentity* expected,
+    const VaultKeyMetadata& metadata, const storage::VaultOperationGuard& access,
+    std::string& error)
+{
+    if (!expected) return true;
+    const QByteArray observed(reinterpret_cast<const char*>(metadata.vaultId.data()),
+        static_cast<qsizetype>(metadata.vaultId.size()));
+    if (expected->vaultId != observed) {
+        error = "Lignée de la session authentifiée modifiée ; modification refusée.";
+        return false;
+    }
+    if (!access.matchesAccess(path, error)) {
+        if (error.empty()) error = "Admission physique de la session authentifiée devenue obsolète.";
+        return false;
+    }
+    return true;
 }
 
 void notifyCommitted(CredentialEvents& events, const QString& databasePath,
@@ -838,15 +670,27 @@ quint64 CredentialService::currentCommitGeneration() noexcept
 bool CredentialService::validate(const Credential& credential, std::string& error)
 {
     error.clear();
-    if (!validCredentialFieldSizes(credential)) {
-        error = "Un champ dépasse la taille maximale autorisée.";
-        return false;
+    const std::array<std::string_view, FieldCount> fields{
+        credential.title, credential.url, credential.username, credential.password, credential.notes};
+    constexpr std::array<const char*, FieldCount> names{
+        "Titre", "URL", "Identifiant", "Mot de passe", "Notes"};
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        const auto maximum = limits::FieldCharacters[i];
+        if (fields[i].size() > 4 * maximum || !limits::validUtf8(fields[i], maximum)) {
+            // Only inspect malformed/over-limit text a second time when its
+            // byte length is already bounded. Never include a field value.
+            if (fields[i].size() <= 4 * maximum && !limits::validUtf8(fields[i]))
+                error = std::string(names[i]) + " : texte Unicode invalide.";
+            else
+                error = std::string(names[i]) + " : maximum " + std::to_string(maximum) + " caractères.";
+            return false;
+        }
     }
-    if (!containsNonWhitespace(credential.title)) {
+    if (!limits::containsNonWhitespace(credential.title)) {
         error = "Le titre est obligatoire et ne doit pas contenir uniquement des espaces.";
         return false;
     }
-    if (!containsNonWhitespace(credential.username)) {
+    if (!limits::containsNonWhitespace(credential.username)) {
         error = "Le nom d'utilisateur est obligatoire et ne doit pas contenir uniquement des espaces.";
         return false;
     }
@@ -859,11 +703,13 @@ bool CredentialService::validate(const Credential& credential, std::string& erro
 
 bool CredentialService::add(
     const std::string& databasePath,
-    const SecureBuffer& dataKey,
+    SecureBuffer& dataKey,
     Credential& credential,
     std::string& error,
-    BackupTriggerMode triggerMode)
+    BackupTriggerMode triggerMode,
+    const VaultFileIdentity* expectedIdentity, CredentialFailure* failure)
 {
+    MutationSafety safety(dataKey, failure);
     error.clear();
 
     if (!validKey(dataKey)) {
@@ -876,69 +722,83 @@ bool CredentialService::add(
     }
 
     storage::VaultOperationGuard mutation;
-    if (!prepareMutation(databasePath, mutation, error, triggerMode)) return false;
+    if (expectedIdentity && triggerMode != BackupTriggerMode::Generational) {
+        error = "Identité de session incompatible avec la politique de modification.";
+        return false;
+    }
+    if (!prepareMutation(databasePath, mutation, error, triggerMode, expectedIdentity)) return false;
     const bool generationalAdmission = triggerMode == BackupTriggerMode::Generational;
 
     services::VaultKeyMetadata metadata{};
 
     if (!loadMetadata(databasePath, metadata, error,
-            generationalAdmission ? &mutation : nullptr)) {
+            generationalAdmission ? &mutation : nullptr, &safety.failure)) {
         return false;
     }
+    if (!verifyMutationSession(databasePath, expectedIdentity, metadata, mutation, error))
+        return false;
 
     // Build the non-secret event payload before entering the transaction: no
     // allocation is allowed to turn a confirmed COMMIT into a reported failure.
     const QString notificationPath = QString::fromStdString(databasePath);
     CredentialEvents& notificationEvents = events();
 
-    Credential candidate;
-    CredentialWiper candidateWiper(candidate);
-    // Armer l'effacement AVANT les copies de chaînes : l'affectation peut
-    // échouer après avoir déjà copié le mot de passe ou d'autres champs.
-    candidate = credential;
+    EntryId candidateId{};
 
     if (!CryptoEngine::initialize()) {
         error = "L'initialisation du moteur cryptographique a échoué.";
         return false;
     }
 
-    randombytes_buf(candidate.id.data(), candidate.id.size());
-    candidate.version = EntryFormatVersion;
+    randombytes_buf(candidateId.data(), candidateId.size());
 
     EncryptedData encrypted;
 
     if (!encryptCredential(
-            metadata, dataKey, candidate, encrypted, error)) {
-        sodium_memzero(candidate.id.data(), candidate.id.size());
+            metadata, dataKey, credential, candidateId, encrypted, error, &safety.failure)) {
+        sodium_memzero(candidateId.data(), candidateId.size());
         return false;
     }
 
     Database database;
 
-    if (!openDatabase(databasePath, database, error, generationalAdmission)) {
-        sodium_memzero(candidate.id.data(), candidate.id.size());
+    if (!openDatabase(databasePath, database, error, false, nullptr, &safety.failure)) {
+        sodium_memzero(candidateId.data(), candidateId.size());
         return false;
     }
 
-    if (!beginTransaction(database.handle, "Ajout", error)) {
-        sodium_memzero(candidate.id.data(), candidate.id.size());
+    if (!verifyMutationSession(databasePath, expectedIdentity, metadata, mutation, error))
+        return false;
+
+    if (!database.pin.companions(storage::VaultCompanions::AllowRollbackJournal, error)) return false;
+    safety.transactionPending = true;
+    if (!beginTransaction(database.handle, "Ajout", error, safety.failure)) {
+        sodium_memzero(candidateId.data(), candidateId.size());
         return false;
     }
 
-    if (!insertEncrypted(database.handle, candidate, encrypted, error)) {
-        rollback(database.handle, "Ajout", error);
-        sodium_memzero(candidate.id.data(), candidate.id.size());
+    if (!insertEncrypted(database.handle, candidateId, encrypted, error, &safety.failure)) {
+        rollback(database.handle, "Ajout", error, safety.failure);
+        sodium_memzero(candidateId.data(), candidateId.size());
         return false;
     }
 
-    if (!commit(database.handle, "Ajout", error)) {
-        sodium_memzero(candidate.id.data(), candidate.id.size());
+    if (!database.pin.companions(storage::VaultCompanions::AllowRollbackJournal, error)) {
+        rollback(database.handle, "Ajout", error, safety.failure);
+        return false;
+    }
+    if (!commit(database.handle, "Ajout", error, safety.failure)) {
+        sodium_memzero(candidateId.data(), candidateId.size());
         return false;
     }
 
-    credential.id = candidate.id;
-    credential.version = candidate.version;
-    sodium_memzero(candidate.id.data(), candidate.id.size());
+    safety.failure = CredentialFailure::WriteUncertain;
+    if (!database.pin.companions(storage::VaultCompanions::AllowRollbackJournal, error)) return false;
+    safety.failure = CredentialFailure::None;
+    safety.transactionPending = false;
+    credential.id = candidateId;
+    credential.version = EntryFormatVersion;
+    sodium_memzero(candidateId.data(), candidateId.size());
 
     notifyCommitted(notificationEvents, notificationPath, CredentialMutation::Added);
 
@@ -950,8 +810,10 @@ bool CredentialService::get(
     const SecureBuffer& dataKey,
     const EntryId& entryId,
     Credential& credential,
-    std::string& error)
+    std::string& error, CredentialFailure* failure, bool* memoryProtectionFailed)
 {
+    if (memoryProtectionFailed) *memoryProtectionFailed = false;
+    if (failure) *failure = CredentialFailure::None;
     error.clear();
     wipeCredential(credential);
     credential.version = EntryFormatVersion;
@@ -963,13 +825,15 @@ bool CredentialService::get(
 
     services::VaultKeyMetadata metadata{};
 
-    if (!loadMetadata(databasePath, metadata, error)) {
+    storage::VaultOperationGuard readAccess;
+    storage::VaultFilePin readPin;
+    if (!loadReadMetadata(databasePath, readAccess, readPin, metadata, error, failure)) {
         return false;
     }
 
     Database database;
 
-    if (!openDatabase(databasePath, database, error)) {
+    if (!openDatabase(databasePath, database, error, true, &readPin, failure)) {
         return false;
     }
 
@@ -982,10 +846,11 @@ bool CredentialService::get(
             dataKey,
             entryId,
             candidate,
-            error)) {
+            error, failure, memoryProtectionFailed)) {
         return false;
     }
 
+    if (!database.pin.companions(database.companions, error)) return false;
     credential = std::move(candidate);
     return true;
 }
@@ -1009,13 +874,15 @@ bool CredentialService::list(
 
     services::VaultKeyMetadata metadata{};
 
-    if (!loadMetadata(databasePath, metadata, error)) {
+    storage::VaultOperationGuard readAccess;
+    storage::VaultFilePin readPin;
+    if (!loadReadMetadata(databasePath, readAccess, readPin, metadata, error)) {
         return false;
     }
 
     Database database;
 
-    if (!openDatabase(databasePath, database, error)) {
+    if (!openDatabase(databasePath, database, error, true, &readPin)) {
         return false;
     }
 
@@ -1082,18 +949,21 @@ bool CredentialService::list(
         return false;
     }
 
+    if (!database.pin.companions(database.companions, error)) return false;
     credentials = std::move(result);
     return true;
 }
 
-bool CredentialService::listSummaries(
+bool CredentialService::visitSummaries(
     const std::string& databasePath,
     const SecureBuffer& dataKey,
-    std::vector<CredentialSummary>& summaries,
-    std::string& error)
+    const SummaryVisitor& visitor,
+    std::string& error, CredentialFailure* failure, bool* memoryProtectionFailed)
 {
+    if (memoryProtectionFailed) *memoryProtectionFailed = false;
+    if (failure) *failure = CredentialFailure::None;
     error.clear();
-    summaries.clear();
+
 
     if (!validKey(dataKey)) {
         error = "La clé du coffre est invalide ou le coffre est verrouillé.";
@@ -1102,13 +972,15 @@ bool CredentialService::listSummaries(
 
     services::VaultKeyMetadata metadata{};
 
-    if (!loadMetadata(databasePath, metadata, error)) {
+    storage::VaultOperationGuard readAccess;
+    storage::VaultFilePin readPin;
+    if (!loadReadMetadata(databasePath, readAccess, readPin, metadata, error, failure)) {
         return false;
     }
 
     Database database;
 
-    if (!openDatabase(databasePath, database, error)) {
+    if (!openDatabase(databasePath, database, error, true, &readPin, failure)) {
         return false;
     }
 
@@ -1118,11 +990,11 @@ bool CredentialService::listSummaries(
             database.handle,
             "SELECT entry_id FROM entries ORDER BY entry_id;",
             statement,
-            error)) {
+            error, failure)) {
         return false;
     }
 
-    std::vector<CredentialSummary> result;
+
 
     try {
         while (true) {
@@ -1133,13 +1005,16 @@ bool CredentialService::listSummaries(
             }
 
             if (stepResult != SQLITE_ROW) {
-                error = sqlite3_errmsg(database.handle);
-                return false;
+                return sqlError(database.handle, stepResult, "Lecture des résumés", error, failure);
             }
 
             if (sqlite3_column_type(statement.handle, 0) != SQLITE_BLOB ||
                 sqlite3_column_bytes(statement.handle, 0) !=
-                    static_cast<int>(models::EntryIdSize)) {
+                    static_cast<int>(models::EntryIdSize)
+                || sqlite3_column_blob(statement.handle, 0) == nullptr) {
+                if (sqlite3_errcode(database.handle) == SQLITE_NOMEM)
+                    return sqlError(database.handle, SQLITE_NOMEM, "Lecture des résumés", error, failure);
+                markUnsafe(failure);
                 error = "Un identifiant d'entrée SQLite est invalide.";
                 return false;
             }
@@ -1161,26 +1036,48 @@ bool CredentialService::listSummaries(
                     dataKey,
                     entryId,
                     credential,
-                    error)) {
+                    error, failure, memoryProtectionFailed)) {
                 sodium_memzero(entryId.data(), entryId.size());
                 return false;
             }
 
-            CredentialSummary summary;
-            summary.id = credential.id;
-            summary.version = credential.version;
-            summary.title = std::move(credential.title);
-            summary.url = std::move(credential.url);
-            summary.username = std::move(credential.username);
-
-            sodium_memzero(entryId.data(), entryId.size());
-            result.push_back(std::move(summary));
+            const models::CredentialSummaryView summary{
+                credential.id, credential.version, credential.title,
+                credential.url, credential.username};
+            if (!visitor(summary)) {
+                error = "Lecture des résumés interrompue.";
+                return false;
+            }
         }
+    } catch (const core::MemoryProtectionError&) {
+        if (memoryProtectionFailed) *memoryProtectionFailed = true;
+        error = "Le système refuse de verrouiller la mémoire sensible.";
+        return false;
     } catch (...) {
-        error = "Mémoire insuffisante pour charger les résumés d'identifiants.";
+        error = "Impossible de parcourir les résumés d'identifiants.";
         return false;
     }
 
+    if (!database.pin.companions(database.companions, error)) return false;
+    return true;
+}
+
+// Compatibility for callers requesting materialized results (not used by
+// the GUI or Native Messaging scan). Each object owns locked memory.
+bool CredentialService::listSummaries(const std::string& databasePath,
+    const SecureBuffer& dataKey, std::vector<CredentialSummary>& summaries,
+    std::string& error, CredentialFailure* failure)
+{
+    summaries.clear();
+    std::vector<CredentialSummary> result;
+    if (!visitSummaries(databasePath, dataKey, [&](const models::CredentialSummaryView& view) {
+        CredentialSummary item;
+        item.id = view.id;
+        item.version = view.version;
+        item.assignFields({view.title, view.url, view.username});
+        result.push_back(std::move(item));
+        return true;
+    }, error, failure)) return false;
     summaries = std::move(result);
     return true;
 }
@@ -1190,9 +1087,9 @@ bool CredentialService::authenticateAll(
 {
     return authenticateAll(databasePath, dataKey, error, nullptr, nullptr);
 }
-bool CredentialService::authenticateAll(
+static bool authenticateAllImpl(
     const std::string& databasePath, const SecureBuffer& dataKey, std::string& error,
-    bool (*cancelled)(void*) noexcept, void* context)
+    bool (*cancelled)(void*) noexcept, void* context, const VaultKeyMetadata* authenticatedMetadata, const storage::VaultFilePin* authenticatedPin)
 {
     error.clear();
     if (!validKey(dataKey)) {
@@ -1200,9 +1097,45 @@ bool CredentialService::authenticateAll(
         return false;
     }
     VaultKeyMetadata metadata{};
-    if (!loadMetadata(databasePath, metadata, error)) return false;
+    storage::VaultOperationGuard readAccess;
+    storage::VaultFilePin readPin;
+    if (!authenticatedMetadata && !loadReadMetadata(databasePath, readAccess, readPin, metadata, error)) return false;
     Database database;
-    if (!openDatabase(databasePath, database, error)) return false;
+    if (!openDatabase(databasePath, database, error, true, authenticatedMetadata ? authenticatedPin : &readPin)) return false;
+    Statement metadataStatement;
+    if (authenticatedMetadata) {
+        // Keep this statement at SQLITE_ROW until the scan ends. Its implicit
+        // SQLite read transaction makes the metadata, integrity_check and entry
+        // authentication one consistent read snapshot, even for an empty vault.
+        if (!prepare(database.handle,
+            "SELECT vault_id,format_version,salt,argon2_operations,argon2_memory,wrap_nonce,wrapped_dek "
+            "FROM main.vault_metadata WHERE id=1;", metadataStatement, error)) return false;
+        const int code = sqlite3_step(metadataStatement.handle);
+        if (code != SQLITE_ROW) {
+            if (code != SQLITE_DONE) return sqlError(database.handle, code, "Vérification des métadonnées", error);
+            error = "Les métadonnées du coffre sont absentes.";
+            return false;
+        }
+        const auto blobMatches = [&](int col, const auto& expected) {
+            if (sqlite3_column_type(metadataStatement.handle, col) != SQLITE_BLOB) return false;
+            const auto* blob = sqlite3_column_blob(metadataStatement.handle, col);
+            return blob && sqlite3_column_bytes(metadataStatement.handle, col) == static_cast<int>(expected.size())
+                && std::memcmp(blob, expected.data(), expected.size()) == 0;
+        };
+        const auto integerMatches = [&](int col, sqlite3_int64 expected) {
+            return sqlite3_column_type(metadataStatement.handle, col) == SQLITE_INTEGER
+                && sqlite3_column_int64(metadataStatement.handle, col) == expected;
+        };
+        metadata = *authenticatedMetadata;
+        if (!blobMatches(0, metadata.vaultId) || !integerMatches(1, metadata.formatVersion)
+            || !blobMatches(2, metadata.salt) || !integerMatches(3, metadata.operationsLimit)
+            || !integerMatches(4, metadata.memoryLimit) || !blobMatches(5, metadata.wrapNonce)
+            || !blobMatches(6, metadata.wrappedDek)) {
+            error = "Les métadonnées ont changé pendant le déverrouillage.";
+            return false;
+        }
+        if (!storage::checkSqliteIntegrity(database.handle, error)) return false;
+    }
     Statement statement;
     if (!prepare(database.handle, "SELECT entry_id FROM entries ORDER BY entry_id;", statement, error))
         return false;
@@ -1212,7 +1145,7 @@ bool CredentialService::authenticateAll(
             return false;
         }
         const int code = sqlite3_step(statement.handle);
-        if (code == SQLITE_DONE) return true;
+        if (code == SQLITE_DONE) return database.pin.companions(database.companions, error);
         if (code != SQLITE_ROW)
             return sqlError(database.handle, code, "Parcours d'authentification", error);
         if (sqlite3_column_type(statement.handle, 0) != SQLITE_BLOB
@@ -1225,19 +1158,35 @@ bool CredentialService::authenticateAll(
         CredentialWiper wiper(credential); // Armed before read/assign can throw.
         EntryId id{};
         std::copy_n(static_cast<const unsigned char*>(sqlite3_column_blob(statement.handle, 0)), id.size(), id.begin());
-        if (!readEntry(database.handle, metadata, dataKey, id, credential, error)
-            || !validate(credential, error)) return false;
+        if (!readEntry(database.handle, metadata, dataKey, id, credential, error)) return false;
+        // readEntry authenticates and validates all plaintext fields before success.
         // The scope ends (and wipes all five strings) before the next SQL step.
     }
 }
 
+bool CredentialService::authenticateAll(
+    const std::string& databasePath, const SecureBuffer& dataKey, std::string& error,
+    bool (*cancelled)(void*) noexcept, void* context)
+{
+    return authenticateAllImpl(databasePath, dataKey, error, cancelled, context, nullptr, nullptr);
+}
+
+bool CredentialService::verifyForUnlock(const std::string& databasePath,
+    const SecureBuffer& dataKey, const VaultKeyMetadata& authenticatedMetadata,
+    const storage::VaultFilePin& authenticatedPin, std::string& error)
+{
+    return authenticateAllImpl(databasePath, dataKey, error, nullptr, nullptr, &authenticatedMetadata, &authenticatedPin);
+}
+
 bool CredentialService::update(
     const std::string& databasePath,
-    const SecureBuffer& dataKey,
+    SecureBuffer& dataKey,
     const Credential& credential,
     std::string& error,
-    BackupTriggerMode triggerMode)
+    BackupTriggerMode triggerMode,
+    const VaultFileIdentity* expectedIdentity, CredentialFailure* failure)
 {
+    MutationSafety safety(dataKey, failure);
     error.clear();
 
     if (!validKey(dataKey)) {
@@ -1250,26 +1199,37 @@ bool CredentialService::update(
     }
 
     storage::VaultOperationGuard mutation;
-    if (!prepareMutation(databasePath, mutation, error, triggerMode)) return false;
+    if (expectedIdentity && triggerMode != BackupTriggerMode::Generational) {
+        error = "Identité de session incompatible avec la politique de modification.";
+        return false;
+    }
+    if (!prepareMutation(databasePath, mutation, error, triggerMode, expectedIdentity)) return false;
     const bool generationalAdmission = triggerMode == BackupTriggerMode::Generational;
 
     services::VaultKeyMetadata metadata{};
 
     if (!loadMetadata(databasePath, metadata, error,
-            generationalAdmission ? &mutation : nullptr)) {
+            generationalAdmission ? &mutation : nullptr, &safety.failure)) {
         return false;
     }
+    if (!verifyMutationSession(databasePath, expectedIdentity, metadata, mutation, error))
+        return false;
 
     const QString notificationPath = QString::fromStdString(databasePath);
     CredentialEvents& notificationEvents = events();
 
     Database database;
 
-    if (!openDatabase(databasePath, database, error, generationalAdmission)) {
+    if (!openDatabase(databasePath, database, error, false, nullptr, &safety.failure)) {
         return false;
     }
 
-    if (!beginTransaction(database.handle, "Modification", error)) {
+    if (!verifyMutationSession(databasePath, expectedIdentity, metadata, mutation, error))
+        return false;
+
+    if (!database.pin.companions(storage::VaultCompanions::AllowRollbackJournal, error)) return false;
+    safety.transactionPending = true;
+    if (!beginTransaction(database.handle, "Modification", error, safety.failure)) {
         return false;
     }
 
@@ -1282,8 +1242,8 @@ bool CredentialService::update(
             dataKey,
             credential.id,
             existing,
-            error)) {
-        rollback(database.handle, "Modification", error);
+            error, &safety.failure)) {
+        rollback(database.handle, "Modification", error, safety.failure);
         return false;
     }
 
@@ -1297,8 +1257,8 @@ bool CredentialService::update(
     // Le sérialiseur et l'écriture SQL imposent déjà EntryFormatVersion ;
     // aucune copie modifiable des champs de l'appelant n'est nécessaire.
     if (!encryptCredential(
-            metadata, dataKey, credential, encrypted, error)) {
-        rollback(database.handle, "Modification", error);
+            metadata, dataKey, credential, credential.id, encrypted, error, &safety.failure)) {
+        rollback(database.handle, "Modification", error, safety.failure);
         return false;
     }
 
@@ -1309,8 +1269,8 @@ bool CredentialService::update(
             "UPDATE entries SET entry_version = ?, nonce = ?, "
             "ciphertext = ? WHERE entry_id = ?;",
             statement,
-            error)) {
-        rollback(database.handle, "Modification", error);
+            error, &safety.failure)) {
+        rollback(database.handle, "Modification", error, safety.failure);
         return false;
     }
 
@@ -1338,35 +1298,45 @@ bool CredentialService::update(
             SQLITE_TRANSIENT)) == SQLITE_OK;
 
     if (!bound) {
-        sqlError(database.handle, bindResult, "Liaison pour UPDATE", error);
-        rollback(database.handle, "Modification", error);
+        sqlError(database.handle, bindResult, "Liaison pour UPDATE", error, &safety.failure);
+        rollback(database.handle, "Modification", error, safety.failure);
         return false;
     }
 
     const int stepResult = sqlite3_step(statement.handle);
     if (stepResult != SQLITE_DONE) {
-        sqlError(database.handle, stepResult, "UPDATE", error);
-        rollback(database.handle, "Modification", error);
+        sqlError(database.handle, stepResult, "UPDATE", error, &safety.failure);
+        rollback(database.handle, "Modification", error, safety.failure);
         return false;
     }
     if (sqlite3_changes(database.handle) != 1) {
         error = "UPDATE : nombre de lignes modifiées inattendu.";
-        rollback(database.handle, "Modification", error);
+        rollback(database.handle, "Modification", error, safety.failure);
         return false;
     }
 
-    if (!commit(database.handle, "Modification", error)) return false;
+    if (!database.pin.companions(storage::VaultCompanions::AllowRollbackJournal, error)) {
+        rollback(database.handle, "Modification", error, safety.failure);
+        return false;
+    }
+    if (!commit(database.handle, "Modification", error, safety.failure)) return false;
+    safety.failure = CredentialFailure::WriteUncertain;
+    if (!database.pin.companions(storage::VaultCompanions::AllowRollbackJournal, error)) return false;
+    safety.failure = CredentialFailure::None;
+    safety.transactionPending = false;
     notifyCommitted(notificationEvents, notificationPath, CredentialMutation::Updated);
     return true;
 }
 
 bool CredentialService::remove(
     const std::string& databasePath,
-    const SecureBuffer& dataKey,
+    SecureBuffer& dataKey,
     const EntryId& entryId,
     std::string& error,
-    BackupTriggerMode triggerMode)
+    BackupTriggerMode triggerMode,
+    const VaultFileIdentity* expectedIdentity, CredentialFailure* failure)
 {
+    MutationSafety safety(dataKey, failure);
     error.clear();
 
     if (!validKey(dataKey)) {
@@ -1375,26 +1345,37 @@ bool CredentialService::remove(
     }
 
     storage::VaultOperationGuard mutation;
-    if (!prepareMutation(databasePath, mutation, error, triggerMode)) return false;
+    if (expectedIdentity && triggerMode != BackupTriggerMode::Generational) {
+        error = "Identité de session incompatible avec la politique de modification.";
+        return false;
+    }
+    if (!prepareMutation(databasePath, mutation, error, triggerMode, expectedIdentity)) return false;
     const bool generationalAdmission = triggerMode == BackupTriggerMode::Generational;
 
     services::VaultKeyMetadata metadata{};
 
     if (!loadMetadata(databasePath, metadata, error,
-            generationalAdmission ? &mutation : nullptr)) {
+            generationalAdmission ? &mutation : nullptr, &safety.failure)) {
         return false;
     }
+    if (!verifyMutationSession(databasePath, expectedIdentity, metadata, mutation, error))
+        return false;
 
     const QString notificationPath = QString::fromStdString(databasePath);
     CredentialEvents& notificationEvents = events();
 
     Database database;
 
-    if (!openDatabase(databasePath, database, error, generationalAdmission)) {
+    if (!openDatabase(databasePath, database, error, false, nullptr, &safety.failure)) {
         return false;
     }
 
-    if (!beginTransaction(database.handle, "Suppression", error)) {
+    if (!verifyMutationSession(databasePath, expectedIdentity, metadata, mutation, error))
+        return false;
+
+    if (!database.pin.companions(storage::VaultCompanions::AllowRollbackJournal, error)) return false;
+    safety.transactionPending = true;
+    if (!beginTransaction(database.handle, "Suppression", error, safety.failure)) {
         return false;
     }
 
@@ -1408,8 +1389,8 @@ bool CredentialService::remove(
             dataKey,
             entryId,
             existing,
-            error)) {
-        rollback(database.handle, "Suppression", error);
+            error, &safety.failure)) {
+        rollback(database.handle, "Suppression", error, safety.failure);
         return false;
     }
 
@@ -1419,30 +1400,38 @@ bool CredentialService::remove(
             database.handle,
             "DELETE FROM entries WHERE entry_id = ?;",
             statement,
-            error)) {
-        rollback(database.handle, "Suppression", error);
+            error, &safety.failure)) {
+        rollback(database.handle, "Suppression", error, safety.failure);
         return false;
     }
 
     if (!bindEntryId(
             statement.handle, 1, entryId, database.handle, error)) {
-        rollback(database.handle, "Suppression", error);
+        rollback(database.handle, "Suppression", error, safety.failure);
         return false;
     }
 
     const int stepResult = sqlite3_step(statement.handle);
     if (stepResult != SQLITE_DONE) {
-        sqlError(database.handle, stepResult, "DELETE", error);
-        rollback(database.handle, "Suppression", error);
+        sqlError(database.handle, stepResult, "DELETE", error, &safety.failure);
+        rollback(database.handle, "Suppression", error, safety.failure);
         return false;
     }
     if (sqlite3_changes(database.handle) != 1) {
         error = "DELETE : nombre de lignes supprimées inattendu.";
-        rollback(database.handle, "Suppression", error);
+        rollback(database.handle, "Suppression", error, safety.failure);
         return false;
     }
 
-    if (!commit(database.handle, "Suppression", error)) return false;
+    if (!database.pin.companions(storage::VaultCompanions::AllowRollbackJournal, error)) {
+        rollback(database.handle, "Suppression", error, safety.failure);
+        return false;
+    }
+    if (!commit(database.handle, "Suppression", error, safety.failure)) return false;
+    safety.failure = CredentialFailure::WriteUncertain;
+    if (!database.pin.companions(storage::VaultCompanions::AllowRollbackJournal, error)) return false;
+    safety.failure = CredentialFailure::None;
+    safety.transactionPending = false;
     notifyCommitted(notificationEvents, notificationPath, CredentialMutation::Removed);
     return true;
 }

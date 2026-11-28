@@ -1,4 +1,17 @@
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <csignal>
+#include <cerrno>
+#include <bit>
+#endif
 #include <gtest/gtest.h>
 #include <sodium.h>
 #include <sqlite3.h>
@@ -162,6 +175,300 @@ TEST(SecureBufferTest, SupportsMoveAssignment)
     ASSERT_EQ(destination.size(), 32U);
     EXPECT_EQ(destination.data()[0], 42);
 }
+
+TEST(SecureBufferTest, SealedBufferSupportsExclusiveScopedReadsWritesAndMoves)
+{
+    using passwall::core::SecureBuffer;
+    static_assert(!std::is_copy_constructible_v<SecureBuffer::ReadAccess>);
+    static_assert(!std::is_move_constructible_v<SecureBuffer::ReadAccess>);
+    static_assert(!std::is_move_constructible_v<SecureBuffer::WriteAccess>);
+    ASSERT_GE(sodium_init(), 0);
+    SecureBuffer buffer(32);
+    buffer.data()[0] = 42;
+    ASSERT_TRUE(buffer.seal());
+    EXPECT_TRUE(buffer.seal());
+    EXPECT_EQ(buffer.data(), nullptr);
+    {
+        auto read = std::as_const(buffer).readAccess();
+        ASSERT_TRUE(read);
+        static_assert(std::is_same_v<decltype(read.bytes()), std::span<const unsigned char>>);
+        EXPECT_EQ(read.bytes()[0], 42);
+        EXPECT_EQ(buffer.data(), nullptr);
+        auto nested = buffer.writeAccess();
+        EXPECT_FALSE(nested);
+        EXPECT_TRUE(nested.bytes().empty());
+        EXPECT_FALSE(buffer.seal());
+        EXPECT_TRUE(read.finish());
+        EXPECT_TRUE(read.finish());
+        EXPECT_TRUE(read.bytes().empty());
+    }
+    {
+        auto write = buffer.writeAccess();
+        ASSERT_TRUE(write);
+        write.bytes()[0] = 73;
+    }
+    SecureBuffer moved(std::move(buffer));
+    EXPECT_TRUE(buffer.empty()); EXPECT_FALSE(buffer.sealed());
+    SecureBuffer replaced(32);
+    replaced = std::move(moved);
+    EXPECT_TRUE(moved.empty()); EXPECT_TRUE(replaced.sealed());
+    EXPECT_EQ(replaced.data(), nullptr);
+    auto read = replaced.readAccess();
+    ASSERT_TRUE(read);
+    EXPECT_EQ(read.bytes()[0], 73);
+    EXPECT_TRUE(read.finish());
+    replaced = SecureBuffer(0);
+    EXPECT_TRUE(replaced.empty());
+    EXPECT_FALSE(replaced.seal());
+    auto empty = replaced.readAccess();
+    EXPECT_FALSE(empty);
+}
+
+#ifdef __linux__
+namespace {
+// Lower only the soft limit. Restore it even after a fatal GTest assertion.
+struct ScopedMemlockRefusal {
+    rlimit original{};
+    bool active = false;
+    bool begin() {
+        if (::getrlimit(RLIMIT_MEMLOCK, &original) != 0) return false;
+        auto limited = original;
+        limited.rlim_cur = 0;
+        active = ::setrlimit(RLIMIT_MEMLOCK, &limited) == 0;
+        return active;
+    }
+    ~ScopedMemlockRefusal() {
+        if (active) EXPECT_EQ(::setrlimit(RLIMIT_MEMLOCK, &original), 0);
+    }
+};
+
+long lockedKiB() {
+    std::ifstream status("/proc/self/status");
+    std::string label;
+    while (status >> label) {
+        if (label == "VmLck:") {
+            long value = -1;
+            return status >> value ? value : -1;
+        }
+        std::string line;
+        std::getline(status, line);
+    }
+    return -1;
+}
+}
+
+TEST(SecureBufferTest, LocksMultiplePagesAndReleasesThemAfterMoveAndDestruction)
+{
+    using passwall::core::SecureBuffer;
+    ASSERT_GE(sodium_init(), 0);
+    const long page = ::sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page, 0);
+    const long before = lockedKiB();
+    ASSERT_GE(before, 0);
+    {
+        SecureBuffer buffer(static_cast<std::size_t>(page) + 1);
+        const long during = lockedKiB();
+        EXPECT_GE(during - before, 2 * page / 1024);
+        auto moved = std::move(buffer);
+        EXPECT_TRUE(buffer.empty());
+        EXPECT_EQ(lockedKiB(), during);
+        moved.data()[0] = 42;
+    }
+    EXPECT_EQ(lockedKiB(), before);
+}
+
+TEST(SecureBufferTest, RealKernelMemlockRefusalRejectsNonemptyButAllowsEmptyAndRecovery)
+{
+    using namespace passwall::core;
+    ASSERT_GE(sodium_init(), 0);
+    const long before = lockedKiB();
+    ASSERT_GE(before, 0);
+    {
+        ScopedMemlockRefusal refusal;
+        ASSERT_TRUE(refusal.begin());
+        EXPECT_NO_THROW({ SecureBuffer empty(0); EXPECT_TRUE(empty.empty()); });
+        for (int i = 0; i < 8; ++i)
+            EXPECT_THROW({ SecureBuffer refused(32); }, MemoryProtectionError);
+        EXPECT_EQ(lockedKiB(), before);
+    }
+    SecureBuffer recovered(32);
+    EXPECT_EQ(recovered.size(), 32u);
+}
+
+namespace {
+// Real kernel fault injection, limited to a child with fictitious data.
+// Install only after sodium_malloc: its own guard-page setup is not the
+// operation under test. All read-write cleanup remains allowed.
+bool denyMprotectMode(int mode)
+{
+    constexpr unsigned modeOffset = offsetof(seccomp_data, args) + 2 * sizeof(std::uint64_t)
+        + (std::endian::native == std::endian::little ? 0u : 4u);
+    sock_filter instructions[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_mprotect, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, modeOffset),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<unsigned>(mode), 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    sock_fprog filter{static_cast<unsigned short>(sizeof(instructions) / sizeof(instructions[0])), instructions};
+    return ::prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL) == 0
+        && ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0;
+}
+
+template<class F>
+void checkProtectionChild(F operation, int signalExpected = 0)
+{
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        const rlimit noCore{0, 0};
+        if (::setrlimit(RLIMIT_CORE, &noCore) != 0 || ::prctl(PR_SET_DUMPABLE, 0UL) != 0) ::_exit(76);
+        std::signal(SIGSEGV, SIG_DFL);
+        std::signal(SIGABRT, SIG_DFL);
+        try { ::_exit(operation()); } catch (...) { ::_exit(75); }
+    }
+    int status = 0;
+    pid_t waited;
+    do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+    ASSERT_EQ(waited, child);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 77) {
+        ADD_FAILURE() << "Kernel did not allow the isolated seccomp fault injection";
+        return;
+    }
+    if (signalExpected != 0) {
+        ASSERT_TRUE(WIFSIGNALED(status)) << status;
+        EXPECT_EQ(WTERMSIG(status), signalExpected);
+    } else {
+        ASSERT_TRUE(WIFEXITED(status)) << status;
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+    }
+}
+}
+
+TEST(SecureBufferTest, SealedPagesRejectReadsAtRestAndWritesDuringReadLoan)
+{
+    using passwall::core::SecureBuffer;
+    ASSERT_GE(sodium_init(), 0);
+    checkProtectionChild([] {
+        SecureBuffer buffer(32);
+        volatile unsigned char* address = buffer.data();
+        *address = 42;
+        if (!buffer.seal()) return 1;
+        return static_cast<int>(*address); // Must fault on the live mapping.
+    }, SIGSEGV);
+    checkProtectionChild([] {
+        SecureBuffer buffer(32);
+        volatile unsigned char* address = buffer.data();
+        *address = 42;
+        if (!buffer.seal()) return 1;
+        auto read = buffer.readAccess();
+        if (!read || read.bytes()[0] != 42) return 2;
+        *address = 73; // Must fault even though reading succeeds.
+        return 3;
+    }, SIGSEGV);
+}
+
+TEST(SecureBufferTest, ExceptionRestoresNoaccessAtKernelLevel)
+{
+    using passwall::core::SecureBuffer;
+    ASSERT_GE(sodium_init(), 0);
+    checkProtectionChild([] {
+        SecureBuffer buffer(32);
+        volatile unsigned char* address = buffer.data();
+        *address = 42;
+        if (!buffer.seal()) return 1;
+        try {
+            auto read = buffer.readAccess();
+            if (!read || read.bytes()[0] != 42) return 2;
+            throw 42;
+        } catch (int) {}
+        return static_cast<int>(*address);
+    }, SIGSEGV);
+}
+
+TEST(SecureBufferTest, RealKernelAccessProtectionRefusalErasesBuffer)
+{
+    using passwall::core::SecureBuffer;
+    ASSERT_GE(sodium_init(), 0);
+    // Initial seal, opening a read-only loan, and restoring noaccess after it.
+    for (int step = 0; step < 3; ++step) {
+        SCOPED_TRACE(step);
+        checkProtectionChild([step] {
+            const long before = lockedKiB();
+            if (before < 0) return 1;
+            SecureBuffer buffer(32);
+            buffer.data()[0] = 42;
+            if (step != 0 && !buffer.seal()) return 2;
+            if (step == 0) {
+                if (!denyMprotectMode(PROT_NONE)) return 77;
+                if (buffer.seal()) return 3;
+            } else if (step == 1) {
+                if (!denyMprotectMode(PROT_READ)) return 77;
+                auto read = buffer.readAccess();
+                if (read) return 4;
+            } else {
+                auto read = buffer.readAccess();
+                if (!read || read.bytes()[0] != 42) return 5;
+                if (!denyMprotectMode(PROT_NONE)) return 77;
+                if (read.finish() || !read.bytes().empty()) return 6;
+            }
+            return buffer.empty() && buffer.data() == nullptr && !buffer.sealed()
+                && lockedKiB() == before ? 0 : 7;
+        });
+    }
+}
+
+TEST(SecureBufferTest, RealKernelCleanupRefusalStopsProcess)
+{
+    using passwall::core::SecureBuffer;
+    ASSERT_GE(sodium_init(), 0);
+    checkProtectionChild([] {
+        SecureBuffer buffer(32);
+        buffer.data()[0] = 42;
+        if (!buffer.seal()) return 1;
+        if (!denyMprotectMode(PROT_READ | PROT_WRITE)) return 77;
+        buffer = SecureBuffer(0); // Cannot safely wipe; process must stop.
+        return 2;
+    }, SIGABRT);
+}
+
+TEST(SecureBufferTest, LiveLoanCannotMoveItsOwner)
+{
+    using passwall::core::SecureBuffer;
+    ASSERT_GE(sodium_init(), 0);
+    checkProtectionChild([] {
+        SecureBuffer buffer(32);
+        if (!buffer.seal()) return 1;
+        auto read = buffer.readAccess();
+        if (!read) return 2;
+        SecureBuffer moved(std::move(buffer));
+        return 3;
+    }, SIGABRT);
+}
+
+TEST(CryptoEngineTest, RealMemlockRefusalClearsPreviousPlaintextWithoutAuthenticationError)
+{
+    using namespace passwall::core;
+    ASSERT_TRUE(CryptoEngine::initialize());
+    Key key{};
+    const std::array<unsigned char, 3> message{1, 2, 3};
+    EncryptedData encrypted;
+    ASSERT_EQ(CryptoEngine::encrypt(message, {}, key, encrypted), CryptoError::None);
+    SecureBuffer plaintext(32);
+    plaintext.data()[0] = 42;
+    {
+        ScopedMemlockRefusal refusal;
+        ASSERT_TRUE(refusal.begin());
+        EXPECT_EQ(CryptoEngine::decrypt(encrypted, {}, key, plaintext), CryptoError::MemoryProtectionFailed);
+        EXPECT_TRUE(plaintext.empty());
+        EXPECT_EQ(plaintext.data(), nullptr);
+    }
+    ASSERT_EQ(CryptoEngine::decrypt(encrypted, {}, key, plaintext), CryptoError::None);
+    ASSERT_EQ(plaintext.size(), message.size());
+    EXPECT_TRUE(std::equal(message.begin(), message.end(), plaintext.data()));
+}
+#endif
 
 TEST(Argon2idTest, SamePasswordAndSaltProduceSameKey)
 {
@@ -519,10 +826,40 @@ TEST(VaultKeyServiceTest, CreatesVaultAndUnlocksWithCorrectPassword)
     ASSERT_EQ(unlockResult, passwall::core::CryptoError::None);
     ASSERT_EQ(unlockedKey.size(), originalKey.size());
 
-    EXPECT_EQ(
-        sodium_memcmp(originalKey.data(), unlockedKey.data(), originalKey.size()),
-        0);
+    ASSERT_TRUE(originalKey.sealed());
+    ASSERT_TRUE(unlockedKey.sealed());
+    EXPECT_EQ(originalKey.data(), nullptr);
+    EXPECT_EQ(unlockedKey.data(), nullptr);
+    auto originalAccess = originalKey.readAccess();
+    auto unlockedAccess = unlockedKey.readAccess();
+    ASSERT_TRUE(originalAccess); ASSERT_TRUE(unlockedAccess);
+    EXPECT_EQ(sodium_memcmp(originalAccess.bytes().data(), unlockedAccess.bytes().data(), originalKey.size()), 0);
+    EXPECT_TRUE(originalAccess.finish()); EXPECT_TRUE(unlockedAccess.finish());
 }
+
+#ifdef __linux__
+TEST(VaultKeyServiceTest, RealMemlockRefusalPublishesNeitherKeyNorMetadataAndAllowsRetry)
+{
+    using namespace passwall;
+    const std::string password = "fictitious-master-password";
+    services::VaultKeyMetadata metadata;
+    core::SecureBuffer key(0);
+    ASSERT_EQ(services::VaultKeyService::create(asPasswordBytes(password), metadata, key), core::CryptoError::None);
+    const auto validMetadata = metadata;
+    {
+        ScopedMemlockRefusal refusal;
+        ASSERT_TRUE(refusal.begin());
+        EXPECT_EQ(services::VaultKeyService::create(asPasswordBytes(password), metadata, key), core::CryptoError::MemoryProtectionFailed);
+        EXPECT_TRUE(key.empty());
+        EXPECT_EQ(metadata.vaultId, services::VaultKeyMetadata{}.vaultId);
+        EXPECT_EQ(metadata.wrappedDek, services::VaultKeyMetadata{}.wrappedDek);
+        EXPECT_EQ(services::VaultKeyService::unlock(asPasswordBytes(password), validMetadata, key), core::CryptoError::MemoryProtectionFailed);
+        EXPECT_TRUE(key.empty());
+    }
+    EXPECT_EQ(services::VaultKeyService::unlock(asPasswordBytes(password), validMetadata, key), core::CryptoError::None);
+    EXPECT_EQ(key.size(), core::KeySize);
+}
+#endif
 
 TEST(VaultKeyServiceTest, RejectsIncorrectPassword)
 {
@@ -641,12 +978,12 @@ TEST(VaultStorageTest, PersistsMetadataAndUnlocksAfterReopening)
 
     ASSERT_EQ(reopenedKey.size(), originalKey.size());
 
-    EXPECT_EQ(
-        sodium_memcmp(
-            reopenedKey.data(),
-            originalKey.data(),
-            originalKey.size()),
-        0);
+    ASSERT_TRUE(reopenedKey.sealed()); ASSERT_TRUE(originalKey.sealed());
+    auto firstAccess = reopenedKey.readAccess();
+    auto secondAccess = originalKey.readAccess();
+    ASSERT_TRUE(firstAccess); ASSERT_TRUE(secondAccess);
+    EXPECT_EQ(sodium_memcmp(firstAccess.bytes().data(), secondAccess.bytes().data(), originalKey.size()), 0);
+    EXPECT_TRUE(firstAccess.finish()); EXPECT_TRUE(secondAccess.finish());
 
     std::error_code removeError;
     std::filesystem::remove(databasePath, removeError);
@@ -697,12 +1034,12 @@ TEST(VaultLifecycleServiceTest, CreatesUnlocksAndRefusesOverwrite)
 
     ASSERT_EQ(reopenedKey.size(), originalKey.size());
 
-    EXPECT_EQ(
-        sodium_memcmp(
-            originalKey.data(),
-            reopenedKey.data(),
-            originalKey.size()),
-        0);
+    ASSERT_TRUE(originalKey.sealed()); ASSERT_TRUE(reopenedKey.sealed());
+    auto firstAccess = originalKey.readAccess();
+    auto secondAccess = reopenedKey.readAccess();
+    ASSERT_TRUE(firstAccess); ASSERT_TRUE(secondAccess);
+    EXPECT_EQ(sodium_memcmp(firstAccess.bytes().data(), secondAccess.bytes().data(), originalKey.size()), 0);
+    EXPECT_TRUE(firstAccess.finish()); EXPECT_TRUE(secondAccess.finish());
 
     std::error_code ignored;
     std::filesystem::remove(databasePath, ignored);

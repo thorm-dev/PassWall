@@ -14,7 +14,7 @@ class QWidget;
 
 namespace passwall::gui {
 
-// Test-route-only, in-memory presentation of the existing generational
+// In-memory presentation of the existing generational
 // coordinator. It owns no token, reservation, retry policy or persistent
 // history: the coordinator remains the sole authority for explicit resumption.
 class GenerationalBackupStatusController final : public QObject {
@@ -72,6 +72,8 @@ private:
     void requestRetry();
     void requestManualBackup();
     void resetForDifferentVault();
+    void refreshCoverageGap();
+    [[nodiscard]] QString coverageGapDetail() const;
     void updateDialog();
     void publishPresentation();
     [[nodiscard]] bool tracksPath(const QString& path) const;
@@ -82,6 +84,9 @@ private:
     QPointer<QDialog> dialog_;
     std::optional<services::VaultFileIdentity> trackedVault_;
     std::optional<services::GenerationalBackupSuspensionState> suspension_;
+    std::optional<services::V2CoverageGap> coverageGap_;
+    quint64 presentationSession_ = 0;
+    bool recoveryConfirmationOpen_ = false;
     QHash<quint64, ObservedRequest> acceptedRequests_;
     QHash<quint64, ObservedRequest> publishedRequests_;
     QHash<quint64, services::GenerationalBackupRotationResult>

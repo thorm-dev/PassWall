@@ -1,6 +1,9 @@
 #include "services/vault_replacement_service.hpp"
+#include "services/restore_job.hpp"
 #include "services/vault_lifecycle_service.hpp"
+#include "services/vault_v2_session.hpp"
 #include "services/vault_key_service.hpp"
+#include "services/global_backup_preferences_store.hpp"
 #include "services/credential_service.hpp"
 #include "core/crypto_engine.hpp"
 #include "storage/vault_storage.hpp"
@@ -8,12 +11,16 @@
 #include "posix_test_io.hpp"
 #include <gtest/gtest.h>
 #include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QThread>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QSettings>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -23,7 +30,10 @@
 #include <cstring>
 #include <functional>
 #include <new>
+#include <memory>
 #include <span>
+#include <utility>
+#include <vector>
 #include <sodium.h>
 #include <sqlite3.h>
 #include <fcntl.h>
@@ -35,38 +45,39 @@
 using namespace passwall::services;
 using passwall::core::SecureBuffer;
 using passwall::storage::VaultOperationGuard;
-VaultReplacementAuthorization issueReplacementEngineTest(const VaultPreferencesStore&, const QString&, QString&);
-VaultReplacementAuthorization issueReplacementEngineTest(const VaultPreferencesStore&, const QString&,
-    ReplacementPrecautionPolicy, QString&);
-ReplacementRecoveryResult recoverPreparedReplacementForTest(const VaultPreferencesStore&, const QString&, const QString&);
-void replacementRegistrySyncFaultForTest(const QString&, int ordinal);
-void replacementCrashAfterRegistrySyncForTest(const QString&);
+VaultReplacementAuthorization issueUnreadableReplacementEngineTest(const QString&, bool, QString&);
+VaultReplacementAuthorization issueReadableReplacementEngineTest(const QString&, bool, QString&);
+VaultReplacementAuthorization issueV2ReplacementEngineTest(const QString&, bool, bool, QString&);
 
 namespace {
 constexpr std::string_view master = "fictitious-replacement-master-v1";
-constexpr std::array<std::size_t, 5> largeFieldSizes{1000, 1100, 1200, 1300, 8192};
-struct SensitiveAllocation {
-    void* pointer = nullptr;
-    std::size_t size = 0;
-    bool wiped = false;
-};
+constexpr std::array<std::size_t, 5> largeFieldSizes{196, 1100, 1012, 1020, 4084};
+// Serialized entry: four magic bytes, five uint32 lengths, then the fields.
+constexpr std::size_t entryHeaderSize = 24;
+constexpr std::size_t smallPlaintextSize = entryHeaderSize
+    + std::string_view("fictitious-title").size()
+    + std::string_view("fictitious-user").size()
+    + std::string_view("fictitious-password").size()
+    + std::string_view("fictitious-notes").size();
+constexpr std::size_t largePlaintextSize = entryHeaderSize + [] {
+    std::size_t total = 0;
+    for (const auto size : largeFieldSizes) total += size;
+    return total;
+}();
+constexpr bool isEntryPlaintextSize(std::size_t size) noexcept {
+    return size == smallPlaintextSize || size == largePlaintextSize;
+}
 struct Probe {
     int liveSecrets = 0, decryptions = 0, exchanges = 0;
     bool wiped = true, cleanAtExchange = false, cleanAtCandidatePublication = false, failExchange = false;
     bool failDirectoryAfterExchange = false, throwAuth = false, unsupportedFs = false;
+    bool failCandidatePublication = false, failCandidateDurability = false, candidatePublished = false;
     bool assertReservations = false, reservationsHeld = false;
-    bool failPrecautionPublication = false, failPrecautionDurability = false, precautionPublished = false;
     bool failCredentialAllocation = false, credentialAllocationInjected = false;
-    int sensitiveStringCount = 0;
+    int credentialAllocationAttempts = 0, credentialBuffersWiped = 0;
     std::function<void()> afterCopyStep;
     QString principal, artifact;
     std::array<std::pair<void*, std::size_t>, 128> allocations {};
-    std::array<SensitiveAllocation, 16> sensitiveStrings {};
-    bool sensitiveStringsWiped() const noexcept {
-        for (int index = 0; index < sensitiveStringCount; ++index)
-            if (!sensitiveStrings[index].wiped) return false;
-        return true;
-    }
 };
 thread_local Probe* active = nullptr;
 bool isZero(const void* pointer, std::size_t size) noexcept {
@@ -100,7 +111,8 @@ class VaultReplacementEngineTest : public ::testing::Test {
 protected:
     QTemporaryDir directory;
     QString principal, source, precaution, config, error;
-    VaultRegistration registered;
+    VaultFileIdentity selected;
+    QString globalConfig;
     QByteArray original, sourceBytes;
     Probe probe;
     ReplacementResult result;
@@ -114,63 +126,154 @@ protected:
         precaution = directory.filePath("precaution.db"); probe.principal = principal;
         std::string failure;
         SecureBuffer key(0);
-        ASSERT_TRUE(VaultLifecycleService::createVault(principal.toStdString(), std::string(master), key, failure));
+        ASSERT_TRUE(VaultLifecycleService::createVault(principal.toStdString(), std::string(master), key, failure, &selected));
         for (int index = 0; index < 3; ++index) {
             passwall::models::Credential entry;
             if (index == 1) {
-                entry.title.assign(largeFieldSizes[0], 't');
+                const auto scalarBytes = [](std::size_t bytes) {
+                    std::string value;
+                    value.reserve(bytes);
+                    for (std::size_t i = 0; i < bytes / 4; ++i) value += "\xF0\x9F\x94\x91";
+                    return value;
+                };
+                entry.title = scalarBytes(largeFieldSizes[0]);
                 entry.url.assign(largeFieldSizes[1], 'u');
-                entry.username.assign(largeFieldSizes[2], 'n');
-                entry.password.assign(largeFieldSizes[3], 'p');
-                entry.notes.assign(largeFieldSizes[4], 'o');
+                entry.username = scalarBytes(largeFieldSizes[2]);
+                entry.password = scalarBytes(largeFieldSizes[3]);
+                entry.notes = scalarBytes(largeFieldSizes[4]);
             } else {
                 entry.title = "fictitious-title"; entry.username = "fictitious-user";
                 entry.password = "fictitious-password"; entry.notes = "fictitious-notes";
             }
-            ASSERT_TRUE(CredentialService::add(principal.toStdString(), key, entry, failure));
+            ASSERT_TRUE(CredentialService::add(principal.toStdString(), key, entry, failure, BackupTriggerMode::Generational, &selected));
             for (auto* field : {&entry.title, &entry.username, &entry.password, &entry.notes}) {
                 sodium_memzero(field->data(), field->size()); field->clear();
             }
             if (index == 1) { ASSERT_TRUE(QFile::copy(principal, source)); ASSERT_EQ(::chmod(source.toLocal8Bit(), 0600), 0); }
         }
-        ASSERT_EQ(store().recognizeOrRegister(principal, registered, error), VaultRecognition::Registered);
+        ASSERT_TRUE(VaultPreferencesStore::inspectVault(principal, selected, error)) << error.toStdString();
+        { QSettings settings(config, QSettings::IniFormat); settings.setValue("unrelated/value", "keep");
+          settings.sync(); ASSERT_EQ(settings.status(), QSettings::NoError); }
+        globalConfig = GlobalBackupPreferencesStore().fileName();
         original = bytes(principal); sourceBytes = bytes(source);
     }
     void TearDown() override { active = nullptr; }
-    VaultPreferencesStore store() const { return VaultPreferencesStore(config); }
-    VaultRegistration read() const {
-        QVector<VaultRegistration> records; QString failure;
-        EXPECT_TRUE(store().list(records, failure));
-        for (const auto& r : records) if (r.localId == registered.localId) return r;
-        ADD_FAILURE(); return {};
+    void seedObsoleteRegistry() {
+        const QJsonObject file{{"path", selected.path}, {"vaultId", QString::fromLatin1(selected.vaultId.toHex())},
+            {"device", QString::number(selected.device)}, {"inode", QString::number(selected.inode)}, {"birthTime", selected.birthTime}};
+        const QJsonObject record{{"localId", QUuid::createUuid().toString(QUuid::WithoutBraces)}, {"file", file},
+            {"backup", QJsonObject{{"automatic", false}, {"directory", QString{}}, {"retainedVersions", 7}}}};
+        QSettings settings(config, QSettings::IniFormat);
+        settings.setValue("vaultRegistry/data", QJsonDocument(QJsonObject{{"version", 1}, {"vaults", QJsonArray{record}}}).toJson(QJsonDocument::Compact));
+        settings.sync(); ASSERT_EQ(settings.status(), QSettings::NoError);
+    }
+    void corruptOrdinaryBackupFields() {
+        ASSERT_NO_FATAL_FAILURE(seedObsoleteRegistry());
+        QSettings settings(config, QSettings::IniFormat);
+        auto root = QJsonDocument::fromJson(settings.value("vaultRegistry/data").toByteArray()).object();
+        auto records = root["vaults"].toArray(); ASSERT_FALSE(records.isEmpty());
+        auto record = records[0].toObject();
+        record.remove("backup"); record["backupRequired"] = "invalid";
+        records[0] = record; root["vaults"] = records;
+        settings.setValue("vaultRegistry/data", QJsonDocument(root).toJson(QJsonDocument::Compact)); settings.sync();
+        ASSERT_EQ(settings.status(), QSettings::NoError);
     }
     QString candidatePath(const QString& operation) const {
         return directory.filePath(".passwall-restore-" + operation + "/candidate.db");
     }
     void automatic() {
-        VaultBackupPreferences preferences; preferences.automatic = true;
-        preferences.directory = directory.filePath("absent-automatic-destination"); preferences.retainedVersions = 11;
-        ASSERT_TRUE(store().updatePreferences(registered.localId, preferences, error));
-        registered = read();
+        const GlobalBackupPreferences preferences{directory.filePath("absent-automatic-destination"), 11};
+        const auto saved = GlobalBackupPreferencesStore(globalConfig).save(preferences);
+        ASSERT_TRUE(saved.valid()) << saved.diagnostic.toStdString();
     }
-    bool run(Control* control = nullptr, std::string_view value = master,
-        const QString* destination = nullptr,
-        ReplacementPrecautionPolicy policy =
-            ReplacementPrecautionPolicy::HistoricalRegistration) {
-        auto authority = issueReplacementEngineTest(
-            store(), registered.localId, policy, error);
-        EXPECT_TRUE(authority.valid(error));
+    bool run(Control* control = nullptr, std::string_view value = master) {
+        const auto configBefore = bytes(config), globalBefore = bytes(globalConfig);
+        auto authority = issueReadableReplacementEngineTest(principal, true, error);
+        if (!authority.valid(error)) { ADD_FAILURE() << error.toStdString(); return false; }
         active = &probe;
         const bool success = authority.replacePrincipal(principal, source, password(value),
-            destination ? *destination : precaution, result, control ? control->callback() : ReplacementControl{});
+            result, control ? control->callback() : ReplacementControl{});
         EXPECT_EQ(probe.liveSecrets, 0); EXPECT_TRUE(probe.wiped); active = nullptr;
+        EXPECT_EQ(bytes(config), configBefore); EXPECT_EQ(bytes(globalConfig), globalBefore);
         authority.reset(); // simulate the caller leaving its operation scope
         EXPECT_FALSE(authority.valid(error));
         return success;
     }
-    void blocked() const {
-        QString failure;
-        EXPECT_EQ(store().recoveryAccess(principal, failure), VaultRecoveryAccess::RecoveryRequired);
+    // Exercise a separate physically unreadable principal.
+    void makeUnreadablePrincipal() {
+        principal = directory.filePath("unreadable.db");
+        QFile file(principal);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        ASSERT_TRUE(file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        const QByteArray payload("fictitious corrupt principal bytes");
+        ASSERT_EQ(file.write(payload), payload.size());
+        file.close();
+        original = bytes(principal);
+        ASSERT_EQ(original, payload);
+        probe.principal = principal;
+    }
+    void makeReadableUnregisteredPrincipal() {
+        const auto originalPrincipal = principal;
+        principal = directory.filePath("readable-unregistered.db");
+        ASSERT_TRUE(QFile::copy(originalPrincipal, principal));
+        ASSERT_EQ(::chmod(principal.toLocal8Bit(), 0600), 0);
+        original = bytes(principal);
+        ASSERT_FALSE(original.isEmpty());
+        ASSERT_NE(original, sourceBytes);
+        probe.principal = principal;
+    }
+    bool runUnreadable(VaultReplacementAuthorization& authority, Control* control = nullptr,
+        std::string_view value = master) {
+        if (!authority.valid(error)) { ADD_FAILURE() << error.toStdString(); return false; }
+        active = &probe;
+        const bool success = authority.replacePrincipal(principal, source, password(value),
+            result, control ? control->callback() : ReplacementControl{});
+        EXPECT_EQ(probe.liveSecrets, 0); EXPECT_TRUE(probe.wiped); active = nullptr;
+        return success;
+    }
+    // Exercise the actual supervisor/private protocol/test worker, not a
+    // second copy of the engine. The private engine issuer uses a simulated
+    // cleanup acknowledgement; real MainWindow issuance is not tested here.
+    void runDelegated(VaultReplacementAuthorization authority, RestoreResult& received,
+        std::vector<ReplacementCheckpoint>& phases, std::string_view value = master,
+        bool cancelBeforeArm = false, bool* reservedAtResult = nullptr) {
+        RestoreJob job(QString::fromUtf8(RESTORE_ENGINE_TEST_WORKER));
+        bool finished = false, terminated = false;
+        QObject::connect(&job, &RestoreJob::phaseChanged, &job, [&](ReplacementCheckpoint phase) {
+            phases.push_back(phase);
+            if (cancelBeforeArm && phase == ReplacementCheckpoint::BeforeArm) job.cancel();
+        });
+        QObject::connect(&job, &RestoreJob::resultReceived, &job, [&](RestoreResult) {
+            if (reservedAtResult) {
+                VaultOperationGuard contender;
+                std::string failure;
+                *reservedAtResult = !contender.tryReserve(principal.toStdString(), failure)
+                    && contender.contended();
+            }
+        });
+        QObject::connect(&job, &RestoreJob::finished, &job, [&](RestoreResult terminal) {
+            received = std::move(terminal); finished = true;
+        });
+        QObject::connect(&job, &RestoreJob::processTerminated, &job, [&] { terminated = true; });
+        ASSERT_TRUE(job.start(std::move(authority), source, password(value))) << job.startError().toStdString();
+        const auto wait = [&](int limit) {
+            QElapsedTimer timer; timer.start();
+            while (!terminated && timer.elapsed() < limit) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                QThread::msleep(1);
+            }
+        };
+        wait(30000);
+        if (!terminated) {
+            job.cancel(); wait(10000);
+            ADD_FAILURE() << "Restoration worker did not terminate within the test deadline";
+        }
+        ASSERT_TRUE(terminated);
+        ASSERT_TRUE(finished);
+        EXPECT_FALSE(job.isActive());
+        EXPECT_NE(job.cleanup(), RestoreCleanup::Pending);
+        VaultOperationGuard released; std::string failure;
+        EXPECT_TRUE(released.tryReserve(principal.toStdString(), failure)) << failure;
     }
     void unchanged() { EXPECT_TRUE(bytes(principal) == original); EXPECT_TRUE(bytes(source) == sourceBytes); }
     void makeAuthenticatedBusinessInvalidSource() {
@@ -205,8 +308,13 @@ protected:
             'P','W','-','E','N','T','R','Y','-','E','N','C','-','v','1',0};
         std::copy(purpose.begin(), purpose.end(), aad.begin() + 36);
         SecureBuffer plaintext(0);
-        ASSERT_EQ(passwall::core::CryptoEngine::decrypt(encrypted, aad,
-            {key.data(), key.size()}, plaintext), passwall::core::CryptoError::None);
+        {
+            auto access = key.readAccess();
+            ASSERT_TRUE(access);
+            ASSERT_EQ(passwall::core::CryptoEngine::decrypt(encrypted, aad,
+                access.bytes(), plaintext), passwall::core::CryptoError::None);
+            ASSERT_TRUE(access.finish());
+        }
         ASSERT_GE(plaintext.size(), 24U);
         const std::uint32_t titleSize = std::uint32_t(plaintext.data()[4])
             | (std::uint32_t(plaintext.data()[5]) << 8)
@@ -214,8 +322,13 @@ protected:
             | (std::uint32_t(plaintext.data()[7]) << 24);
         ASSERT_GT(titleSize, 0U); ASSERT_GE(plaintext.size(), 24U + titleSize);
         std::memset(plaintext.data() + 24, ' ', titleSize);
-        ASSERT_EQ(passwall::core::CryptoEngine::encrypt({plaintext.data(), plaintext.size()}, aad,
-            {key.data(), key.size()}, encrypted), passwall::core::CryptoError::None);
+        {
+            auto access = key.readAccess();
+            ASSERT_TRUE(access);
+            ASSERT_EQ(passwall::core::CryptoEngine::encrypt({plaintext.data(), plaintext.size()}, aad,
+                access.bytes(), encrypted), passwall::core::CryptoError::None);
+            ASSERT_TRUE(access.finish());
+        }
         sqlite3_finalize(raw); finalize.value = nullptr;
         raw = nullptr;
         ASSERT_EQ(sqlite3_prepare_v2(database,
@@ -228,65 +341,49 @@ protected:
         ASSERT_EQ(sqlite3_changes(database), 1);
         sourceBytes = bytes(source);
     }
-    void newProcessRecovery(ReplacementLayout expected) {
-        const auto record = read();
-        const auto intent = record.replacement ? record.replacement : record.resolvedReplacement;
-        ASSERT_TRUE(intent);
+    void authenticateCurrentInFreshProcess(std::size_t entries) {
+        const auto before = bytes(principal), settingsBefore = bytes(config);
         QProcess child;
-        child.start(QCoreApplication::applicationFilePath(), {"--replacement-recover", config,
-            registered.localId, intent->operationId, QString::number(int(expected))});
-        ASSERT_TRUE(child.waitForFinished(10000)); ASSERT_EQ(child.exitStatus(), QProcess::NormalExit);
-        EXPECT_EQ(child.exitCode(), 0);
+        child.start(QCoreApplication::applicationFilePath(), {"--authenticate-current", principal, QString::number(qulonglong(entries))});
+        ASSERT_TRUE(child.waitForFinished(15000)); ASSERT_EQ(child.exitStatus(), QProcess::NormalExit);
+        EXPECT_EQ(child.exitCode(), 0) << child.readAllStandardError().constData();
+        EXPECT_EQ(bytes(principal), before); EXPECT_EQ(bytes(config), settingsBefore);
+    }
+    QString interruptedArtifact() const {
+        const auto dirs = QDir(directory.path()).entryList({".passwall-restore-*"}, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot);
+        EXPECT_EQ(dirs.size(), 1); if (dirs.size() != 1) return {};
+        return directory.filePath(dirs.front() + "/candidate.db");
     }
     void crashAt(ReplacementCheckpoint point) {
+        const auto settingsBefore = bytes(config);
         const pid_t child = ::fork(); ASSERT_GE(child, 0);
         if (child == 0) {
-            auto authority = issueReplacementEngineTest(store(), registered.localId, error);
+            auto authority = issueReadableReplacementEngineTest(principal, true, error);
             if (!authority.valid(error)) ::_exit(80);
             Control control{[&](ReplacementCheckpoint p) { if (p == point) ::_exit(71); return false; }};
             ReplacementResult r;
-            const bool completed = authority.replacePrincipal(principal, source, password(), precaution, r, control.callback());
+            const bool completed = authority.replacePrincipal(principal, source, password(), r, control.callback());
             ::_exit(completed ? 81 : 82);
         }
         int status = 0; ASSERT_EQ(::waitpid(child, &status, 0), child);
         ASSERT_TRUE(WIFEXITED(status)); ASSERT_EQ(WEXITSTATUS(status), 71);
-        blocked();
+        EXPECT_EQ(bytes(config), settingsBefore);
     }
-    void heldOldArtifactRefusesRecoveryUntilExit() {
-        const auto before = read(); ASSERT_TRUE(before.replacement); ASSERT_TRUE(before.replacement->candidate);
-        const auto op = before.replacement->operationId, oldPath = before.replacement->candidate->path;
-        const auto newBytes = bytes(principal), oldBytes = bytes(oldPath);
-        int ready[2], release[2]; ASSERT_EQ(::pipe2(ready, O_CLOEXEC), 0); ASSERT_EQ(::pipe2(release, O_CLOEXEC), 0);
-        const auto child = ::fork(); ASSERT_GE(child, 0);
-        if (child == 0) {
-            ::close(ready[0]); ::close(release[1]);
-            VaultOperationGuard reservation; std::string failure;
-            const bool held = reservation.tryReserve(oldPath.toStdString(), failure);
-            if (!passwall::test_io::writeAll(ready[1], held ? "r" : "e", 1)) ::_exit(83);
-            char byte = 0; const auto eof = passwall::test_io::readSome(release[0], &byte, 1);
-            ::_exit(held && eof == 0 ? 0 : 84);
-        }
-        ::close(ready[1]); ::close(release[0]); char response = 0;
-        const auto count = passwall::test_io::readSome(ready[0], &response, 1); ::close(ready[0]);
-        EXPECT_EQ(count, 1); EXPECT_EQ(response, 'r');
-        const auto previousExchanges = probe.exchanges;
-        active = &probe;
-        const auto refused = VaultReplacementAuthorization::recoverReplacement(store(), registered.localId, op,
-            ReplacementRecoveryAction::FinalizeExchanged);
-        EXPECT_NE(refused.finalization.state, ReplacementFinalizationState::Resolved);
-        EXPECT_TRUE(read().replacement); blocked();
-        EXPECT_EQ(bytes(principal), newBytes); EXPECT_EQ(bytes(oldPath), oldBytes); EXPECT_EQ(probe.exchanges, previousExchanges);
-        ::close(release[1]); // EOF, not a signal or timeout, releases the simulated holder.
-        int status = 0; ASSERT_EQ(::waitpid(child, &status, 0), child); ASSERT_TRUE(WIFEXITED(status)); ASSERT_EQ(WEXITSTATUS(status), 0);
-        active = nullptr;
-        newProcessRecovery(ReplacementLayout::Resolved);
-        EXPECT_FALSE(read().replacement); EXPECT_EQ(bytes(principal), newBytes); EXPECT_EQ(bytes(oldPath), oldBytes);
-    }
+
 };
 } // namespace
 
 extern "C" void* __real_sodium_malloc(std::size_t);
 extern "C" void* __wrap_sodium_malloc(std::size_t size) {
+    if (active && isEntryPlaintextSize(size)) {
+        ++active->credentialAllocationAttempts;
+        // Fail the second entry regardless of the random order of entry IDs.
+        if (active->failCredentialAllocation && active->credentialAllocationAttempts == 2) {
+            active->failCredentialAllocation = false;
+            active->credentialAllocationInjected = true;
+            return nullptr;
+        }
+    }
     void* pointer = __real_sodium_malloc(size);
     if (active && pointer) for (auto& item : active->allocations) if (!item.first) {
         item = {pointer, size}; ++active->liveSecrets; break;
@@ -296,32 +393,12 @@ extern "C" void* __wrap_sodium_malloc(std::size_t size) {
 extern "C" void __real_sodium_free(void*);
 extern "C" void __wrap_sodium_free(void* pointer) {
     if (active && pointer) for (auto& item : active->allocations) if (item.first == pointer) {
-        active->wiped &= isZero(pointer, item.second); --active->liveSecrets; item = {}; break;
+        const bool zero = isZero(pointer, item.second);
+        active->wiped &= zero;
+        if (zero && isEntryPlaintextSize(item.second)) ++active->credentialBuffersWiped;
+        --active->liveSecrets; item = {}; break;
     }
     __real_sodium_free(pointer);
-}
-extern "C" void __real_sodium_memzero(void*, std::size_t);
-extern "C" void __wrap_sodium_memzero(void* pointer, std::size_t size) {
-    __real_sodium_memzero(pointer, size);
-    if (active && pointer) for (auto& allocation : active->sensitiveStrings)
-        if (allocation.pointer == pointer && allocation.size == size)
-            allocation.wiped = isZero(pointer, size);
-}
-extern "C" void* realNew(std::size_t) asm("__real__Znwm");
-extern "C" void* wrappedNew(std::size_t) asm("__wrap__Znwm");
-extern "C" void* wrappedNew(std::size_t size) {
-    if (active && active->failCredentialAllocation && size == largeFieldSizes.back() + 1) {
-        active->failCredentialAllocation = false;
-        active->credentialAllocationInjected = true;
-        throw std::bad_alloc{};
-    }
-    void* pointer = realNew(size);
-    if (active && pointer && active->sensitiveStringCount < int(active->sensitiveStrings.size()))
-        for (const auto fieldSize : largeFieldSizes) if (size == fieldSize + 1) {
-            active->sensitiveStrings[active->sensitiveStringCount++] = {pointer, fieldSize, false};
-            break;
-        }
-    return pointer;
 }
 extern "C" int __real_crypto_aead_xchacha20poly1305_ietf_decrypt(
     unsigned char*, unsigned long long*, unsigned char*, const unsigned char*, unsigned long long,
@@ -347,8 +424,8 @@ extern "C" int __wrap_fstatfs(int fd, struct statfs* status) {
     return code;
 }
 bool replacementEngineSyncFault(int) {
-    if (active && active->precautionPublished && active->failPrecautionDurability) {
-        active->failPrecautionDurability = false; return true;
+    if (active && active->candidatePublished && active->failCandidateDurability) {
+        active->failCandidateDurability = false; return true;
     }
     if (active && active->exchanges && active->failDirectoryAfterExchange) {
         active->failDirectoryAfterExchange = false; return true;
@@ -357,12 +434,13 @@ bool replacementEngineSyncFault(int) {
 }
 extern "C" int __real_linkat(int, const char*, int, const char*, int);
 extern "C" int __wrap_linkat(int a, const char* x, int b, const char* y, int flags) {
-    const bool precaution = active && std::strcmp(y, "precaution.db") == 0;
-    if (precaution && active->failPrecautionPublication) { errno = EACCES; return -1; }
+    const bool candidate = active && std::strcmp(y, "candidate.db") == 0;
+    if (candidate && active->failCandidatePublication) { errno = EACCES; return -1; }
     const int code = __real_linkat(a, x, b, y, flags);
-    if (precaution && code == 0) active->precautionPublished = true;
-    if (active && code == 0 && std::strcmp(y, "candidate.db") == 0)
+    if (candidate && code == 0) {
+        active->candidatePublished = true;
         active->cleanAtCandidatePublication = active->liveSecrets == 0;
+    }
     return code;
 }
 extern "C" int __real_sqlite3_backup_step(sqlite3_backup*, int);
@@ -400,15 +478,467 @@ TEST_F(VaultReplacementEngineTest, AuthenticatesEveryEntryAndReplacesWholeVault)
     ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure));
     EXPECT_EQ(summaries.size(), 2u);
     EXPECT_EQ(result.finalization.state, ReplacementFinalizationState::Resolved);
-    EXPECT_EQ(store().recoveryAccess(principal, error), VaultRecoveryAccess::Allowed);
+
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalRestoresAuthenticatedSourceWithoutJournal) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    const auto registry = bytes(config);
+    ASSERT_FALSE(registry.isEmpty());
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    ASSERT_TRUE(runUnreadable(authority)) << result.diagnostic.toStdString();
+    EXPECT_EQ(result.outcome, ReplacementOutcome::Replaced);
+    EXPECT_EQ(result.finalization.state, ReplacementFinalizationState::Resolved);
+    EXPECT_EQ(probe.exchanges, 1);
+    EXPECT_TRUE(probe.cleanAtExchange);
+    EXPECT_FALSE(authority.valid(error));
+    EXPECT_EQ(bytes(result.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes);
+    EXPECT_EQ(bytes(config), registry);
+    SecureBuffer key(0); std::string failure;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure)) << failure;
+    std::vector<passwall::models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure)) << failure;
+    EXPECT_EQ(summaries.size(), 2u);
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalRequiresExplicitConsent) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueUnreadableReplacementEngineTest(principal, false, error);
+    EXPECT_FALSE(authority.valid(error));
+    EXPECT_EQ(bytes(principal), original);
+    EXPECT_EQ(bytes(config), registry);
+}
+TEST_F(VaultReplacementEngineTest, ReadablePrincipalCannotUseUnknownLineageAuthority) {
+    // Refusal must come from the readable lineage proof.
+    principal = directory.filePath("unregistered-readable.db");
+    ASSERT_TRUE(QFile::copy(source, principal));
+    original = bytes(principal);
+    const auto registry = bytes(config);
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    EXPECT_TRUE(error.contains("Lignée lisible")) << error.toStdString();
+    EXPECT_FALSE(authority.valid(error));
+    unchanged();
+    EXPECT_EQ(bytes(config), registry);
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalWrongPasswordDoesNotExchange) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    EXPECT_FALSE(runUnreadable(authority, nullptr, "wrong-fictitious-master"));
+    EXPECT_TRUE(result.sourceAuthenticationFailed);
+    EXPECT_EQ(result.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_EQ(probe.exchanges, 0);
+    EXPECT_TRUE(authority.abandonPreparation(error)) << error.toStdString();
+    unchanged();
+    EXPECT_EQ(bytes(config), registry);
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalChangedAfterPreparationIsNotExchanged) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    const QByteArray changed("different corrupt principal bytes");
+    QFile file(principal);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    ASSERT_EQ(file.write(changed), changed.size());
+    file.close();
+    EXPECT_FALSE(runUnreadable(authority));
+    EXPECT_EQ(probe.exchanges, 0);
+    EXPECT_EQ(bytes(principal), changed);
+    EXPECT_EQ(bytes(source), sourceBytes);
+    EXPECT_EQ(bytes(config), registry);
+    EXPECT_FALSE(authority.abandonPreparation(error));
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalDelegatedWorkerRestoresWithoutJournal) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    const auto operation = authority.operationId();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    bool reservedAtResult = false;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases, master, false, &reservedAtResult));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::EngineResult);
+    ASSERT_EQ(terminal.replacement.outcome, ReplacementOutcome::Replaced) << terminal.replacement.diagnostic.toStdString();
+    EXPECT_EQ(terminal.replacement.finalization.state, ReplacementFinalizationState::Resolved);
+    EXPECT_EQ(terminal.replacement.operationId, operation);
+    EXPECT_TRUE(reservedAtResult);
+    EXPECT_EQ(bytes(terminal.replacement.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes);
+    EXPECT_EQ(bytes(config), registry);
+    SecureBuffer key(0); std::string failure;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure)) << failure;
+    std::vector<passwall::models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure)) << failure;
+    EXPECT_EQ(summaries.size(), 2u);
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalDelegatedWorkerWrongMasterDoesNotExchange) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases, "wrong-fictitious-master"));
+    EXPECT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::SourceAuthenticationFailed);
+    EXPECT_TRUE(terminal.replacement.sourceAuthenticationFailed);
+    EXPECT_EQ(terminal.replacement.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_TRUE(terminal.replacement.recoveryArtifact.isEmpty());
+    unchanged(); EXPECT_EQ(bytes(config), registry);
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalDelegatedWorkerRejectsChangedBytesBeforeWork) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    const QByteArray changed("fictitious replacement of corrupt bytes");
+    QFile file(principal);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    ASSERT_EQ(file.write(changed), changed.size()); file.close();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases));
+    EXPECT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::Refused);
+    EXPECT_TRUE(phases.empty());
+    EXPECT_EQ(terminal.replacement.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_TRUE(terminal.replacement.recoveryArtifact.isEmpty());
+    EXPECT_EQ(bytes(principal), changed);
+    EXPECT_EQ(bytes(source), sourceBytes);
+    EXPECT_EQ(bytes(config), registry);
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalDelegatedWorkerCancellationBeforeArm) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases, master, true));
+    EXPECT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::EngineResult);
+    EXPECT_EQ(terminal.replacement.outcome, ReplacementOutcome::CancelledBeforeEngagement);
+    ASSERT_FALSE(phases.empty()); EXPECT_EQ(phases.back(), ReplacementCheckpoint::BeforeArm);
+    unchanged(); EXPECT_EQ(bytes(config), registry);
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalWithObsoleteRegistryRestoresWithoutJournal) {
+    ASSERT_NO_FATAL_FAILURE(seedObsoleteRegistry());
+    const auto registry = bytes(config);
+    const QByteArray changed("fictitious unreadable registered principal");
+    QFile file(principal);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    ASSERT_EQ(file.write(changed), changed.size()); file.close();
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    bool reservedAtResult = false;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases, master, false, &reservedAtResult));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::EngineResult);
+    ASSERT_EQ(terminal.replacement.outcome, ReplacementOutcome::Replaced) << terminal.replacement.diagnostic.toStdString();
+    EXPECT_EQ(terminal.replacement.finalization.state, ReplacementFinalizationState::Resolved);
+    EXPECT_TRUE(reservedAtResult);
+    EXPECT_EQ(bytes(terminal.replacement.recoveryArtifact), changed);
+    EXPECT_EQ(bytes(source), sourceBytes); EXPECT_EQ(bytes(config), registry);
+    SecureBuffer key(0); std::string failure;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure)) << failure;
+    std::vector<passwall::models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure)) << failure;
+    EXPECT_EQ(summaries.size(), 2u);
+}
+TEST_F(VaultReplacementEngineTest, UnreadablePrincipalDelegatedWorkerIgnoresCorruptedRegistry) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    auto authority = issueUnreadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    { QSettings settings(config, QSettings::IniFormat);
+      settings.setValue("vaultRegistry/data", QByteArray("not-json")); settings.sync();
+      ASSERT_EQ(settings.status(), QSettings::NoError); }
+    const auto registry = bytes(config);
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::EngineResult);
+    ASSERT_EQ(terminal.replacement.outcome, ReplacementOutcome::Replaced);
+    EXPECT_EQ(bytes(terminal.replacement.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes); EXPECT_EQ(bytes(config), registry);
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(2));
+}
+TEST_F(VaultReplacementEngineTest, ReadableTransientPrincipalRestoresWithoutJournal) {
+    ASSERT_NO_FATAL_FAILURE(makeReadableUnregisteredPrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    ASSERT_TRUE(runUnreadable(authority)) << result.diagnostic.toStdString();
+    EXPECT_EQ(result.outcome, ReplacementOutcome::Replaced);
+    EXPECT_EQ(result.finalization.state, ReplacementFinalizationState::Resolved);
+    EXPECT_EQ(probe.exchanges, 1);
+    EXPECT_TRUE(probe.cleanAtExchange);
+    EXPECT_EQ(bytes(result.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes);
+    EXPECT_EQ(bytes(config), registry);
+    EXPECT_FALSE(authority.valid(error));
+    SecureBuffer key(0); std::string failure;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure)) << failure;
+    std::vector<passwall::models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure)) << failure;
+    EXPECT_EQ(summaries.size(), 2u);
+}
+// These exercise the production (journal-free) path with real engine fault
+// injection.
+TEST_F(VaultReplacementEngineTest, TransientReservationsCoverBothNamesThroughExchange) {
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    probe.assertReservations = true;
+    Control c{[&](auto p) {
+        if (p == ReplacementCheckpoint::CandidateStaged) probe.artifact = result.recoveryArtifact;
+        if (p == ReplacementCheckpoint::BeforeExchange || p == ReplacementCheckpoint::AfterExchange) {
+            VaultOperationGuard a, b; std::string failure;
+            EXPECT_FALSE(a.tryAccess(principal.toStdString(), failure));
+            EXPECT_FALSE(b.tryAccess(result.recoveryArtifact.toStdString(), failure));
+            EXPECT_EQ(bytes(config), registry);
+        }
+        return false;
+    }};
+    ASSERT_TRUE(runUnreadable(authority, &c)) << result.diagnostic.toStdString();
+    EXPECT_TRUE(probe.reservationsHeld); EXPECT_TRUE(probe.cleanAtExchange);
+    EXPECT_EQ(probe.exchanges, 1); EXPECT_EQ(bytes(result.recoveryArtifact), original);
+    EXPECT_EQ(bytes(config), registry); EXPECT_EQ(bytes(source), sourceBytes);
+    EXPECT_FALSE(authority.valid(error));
+}
+TEST_F(VaultReplacementEngineTest, TransientRejectsReplacedCandidateBeforeExchange) {
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    Control c{[&](auto p) {
+        if (p == ReplacementCheckpoint::BeforeExchange) {
+            EXPECT_TRUE(QFile::rename(result.recoveryArtifact, result.recoveryArtifact + ".preserved"));
+            EXPECT_TRUE(QFile::copy(source, result.recoveryArtifact));
+        }
+        return false;
+    }};
+    EXPECT_FALSE(runUnreadable(authority, &c)); EXPECT_EQ(probe.exchanges, 0);
+    unchanged(); EXPECT_EQ(bytes(config), registry);
+    EXPECT_TRUE(QFile::exists(result.recoveryArtifact + ".preserved"));
+}
+TEST_F(VaultReplacementEngineTest, TransientExchangeFailurePreservesBothFilesWithoutJournal) {
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    probe.failExchange = true;
+    EXPECT_FALSE(runUnreadable(authority));
+    EXPECT_EQ(result.outcome, ReplacementOutcome::EngagedRecoveryRequired);
+    EXPECT_EQ(probe.exchanges, 1); unchanged();
+    EXPECT_TRUE(QFile::exists(result.recoveryArtifact)); EXPECT_EQ(bytes(config), registry);
+    EXPECT_FALSE(authority.valid(error));
+}
+TEST_F(VaultReplacementEngineTest, TransientDirectorySyncFailureNeverClaimsSuccess) {
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    probe.failDirectoryAfterExchange = true;
+    EXPECT_FALSE(runUnreadable(authority));
+    EXPECT_EQ(result.outcome, ReplacementOutcome::ReplacedDurabilityUnconfirmed);
+    EXPECT_EQ(probe.exchanges, 1); EXPECT_NE(bytes(principal), original);
+    EXPECT_EQ(bytes(result.recoveryArtifact), original); EXPECT_EQ(bytes(source), sourceBytes);
+    EXPECT_EQ(bytes(config), registry); EXPECT_FALSE(authority.valid(error));
+}
+TEST_F(VaultReplacementEngineTest, FinalProofSyncFailureNeverConfirmsPublication) {
+    Control c{[&](auto p) {
+        if (p == ReplacementCheckpoint::AfterDirectorySync) probe.failDirectoryAfterExchange = true;
+        return false;
+    }};
+    EXPECT_FALSE(run(&c));
+    EXPECT_EQ(probe.exchanges, 1);
+    EXPECT_EQ(result.outcome, ReplacementOutcome::ReplacedFinalizationPending);
+    EXPECT_EQ(result.finalization.state, ReplacementFinalizationState::RecoveryRequired);
+    EXPECT_EQ(bytes(result.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes);
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(2));
+}
+TEST_F(VaultReplacementEngineTest, TransientFinalizationRefusesChangedNewBytes) {
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    Control c{[&](auto p) {
+        if (p == ReplacementCheckpoint::AfterDirectorySync) {
+            QFile f(principal); EXPECT_TRUE(f.open(QIODevice::Append)); EXPECT_EQ(f.write("x"), 1);
+        }
+        return false;
+    }};
+    EXPECT_FALSE(runUnreadable(authority, &c)); EXPECT_EQ(probe.exchanges, 1);
+    EXPECT_EQ(result.outcome, ReplacementOutcome::ReplacedFinalizationPending);
+    EXPECT_EQ(result.finalization.state, ReplacementFinalizationState::RecoveryRequired);
+    EXPECT_EQ(bytes(result.recoveryArtifact), original); EXPECT_EQ(bytes(source), sourceBytes);
+    EXPECT_EQ(bytes(config), registry); EXPECT_FALSE(authority.valid(error));
+}
+TEST_F(VaultReplacementEngineTest, TransientFinalizationRefusesChangedOldBytes) {
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    Control c{[&](auto p) {
+        if (p == ReplacementCheckpoint::AfterDirectorySync) {
+            QFile f(result.recoveryArtifact); EXPECT_TRUE(f.open(QIODevice::Append)); EXPECT_EQ(f.write("x"), 1);
+        }
+        return false;
+    }};
+    EXPECT_FALSE(runUnreadable(authority, &c)); EXPECT_EQ(probe.exchanges, 1);
+    EXPECT_EQ(result.outcome, ReplacementOutcome::ReplacedFinalizationPending);
+    EXPECT_EQ(result.finalization.state, ReplacementFinalizationState::RecoveryRequired);
+    EXPECT_EQ(bytes(result.recoveryArtifact), original + "x"); EXPECT_EQ(bytes(source), sourceBytes);
+    EXPECT_NE(bytes(principal), original); EXPECT_EQ(bytes(config), registry);
+    EXPECT_FALSE(authority.valid(error));
+}
+TEST_F(VaultReplacementEngineTest, ReadableTransientPrincipalRequiresExplicitConsent) {
+    ASSERT_NO_FATAL_FAILURE(makeReadableUnregisteredPrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, false, error);
+    EXPECT_TRUE(error.contains("non confirmé")) << error.toStdString();
+    EXPECT_FALSE(authority.valid(error));
+    unchanged(); EXPECT_EQ(bytes(config), registry);
+}
+TEST_F(VaultReplacementEngineTest, ReadablePrincipalWithObsoleteRegistryRestoresWithoutJournal) {
+    ASSERT_NO_FATAL_FAILURE(seedObsoleteRegistry());
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    ASSERT_TRUE(runUnreadable(authority)) << result.diagnostic.toStdString();
+    EXPECT_EQ(result.outcome, ReplacementOutcome::Replaced);
+    EXPECT_EQ(result.finalization.state, ReplacementFinalizationState::Resolved);
+    EXPECT_EQ(probe.exchanges, 1); EXPECT_TRUE(probe.cleanAtExchange);
+    EXPECT_EQ(bytes(result.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes); EXPECT_EQ(bytes(config), registry);
+    SecureBuffer key(0); std::string failure;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure)) << failure;
+    std::vector<passwall::models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure)) << failure;
+    EXPECT_EQ(summaries.size(), 2u);
+}
+TEST_F(VaultReplacementEngineTest, ReadableTransientPrincipalRefusesDifferentLineageBeforeUnwrap) {
+    ASSERT_NO_FATAL_FAILURE(makeReadableUnregisteredPrincipal());
+    const auto registry = bytes(config);
+    // A real independently created vault, with the same fictitious password.
+    const auto foreign = directory.filePath("foreign.db");
+    { SecureBuffer key(0); std::string failure;
+      ASSERT_TRUE(VaultLifecycleService::createVault(foreign.toStdString(), std::string(master), key, failure)) << failure; }
+    source = foreign; sourceBytes = bytes(source);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    EXPECT_FALSE(runUnreadable(authority));
+    EXPECT_TRUE(result.diagnostic.contains("autre lignée")) << result.diagnostic.toStdString();
+    EXPECT_FALSE(result.sourceAuthenticationFailed);
+    EXPECT_EQ(probe.decryptions, 0); EXPECT_EQ(probe.exchanges, 0);
+    EXPECT_EQ(result.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_TRUE(authority.abandonPreparation(error)) << error.toStdString();
+    unchanged(); EXPECT_EQ(bytes(config), registry);
+}
+TEST_F(VaultReplacementEngineTest, ReadableTransientPrincipalDelegatedWorkerRestoresWithoutJournal) {
+    ASSERT_NO_FATAL_FAILURE(makeReadableUnregisteredPrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    const auto operation = authority.operationId();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    bool reservedAtResult = false;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases, master, false, &reservedAtResult));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::EngineResult);
+    ASSERT_EQ(terminal.replacement.outcome, ReplacementOutcome::Replaced) << terminal.replacement.diagnostic.toStdString();
+    EXPECT_EQ(terminal.replacement.finalization.state, ReplacementFinalizationState::Resolved);
+    EXPECT_EQ(terminal.replacement.operationId, operation);
+    EXPECT_TRUE(reservedAtResult);
+    EXPECT_EQ(bytes(terminal.replacement.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes); EXPECT_EQ(bytes(config), registry);
+    SecureBuffer key(0); std::string failure;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure)) << failure;
+    std::vector<passwall::models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure)) << failure;
+    EXPECT_EQ(summaries.size(), 2u);
+}
+TEST_F(VaultReplacementEngineTest, TransientWorkerIgnoresObsoleteBackupFieldsChangedAfterIssuance) {
+    ASSERT_NO_FATAL_FAILURE(makeReadableUnregisteredPrincipal());
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    ASSERT_NO_FATAL_FAILURE(corruptOrdinaryBackupFields());
+    const auto registry = bytes(config);
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::EngineResult);
+    ASSERT_EQ(terminal.replacement.outcome, ReplacementOutcome::Replaced) << terminal.replacement.diagnostic.toStdString();
+    EXPECT_EQ(terminal.replacement.finalization.state, ReplacementFinalizationState::Resolved);
+    EXPECT_EQ(bytes(terminal.replacement.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes); EXPECT_EQ(bytes(config), registry);
+    SecureBuffer key(0); std::string failure;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure)) << failure;
+    std::vector<passwall::models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure)) << failure;
+    EXPECT_EQ(summaries.size(), 2u);
+}
+TEST_F(VaultReplacementEngineTest, RegisteredTransientWorkerIgnoresMalformedBackupFields) {
+    ASSERT_NO_FATAL_FAILURE(corruptOrdinaryBackupFields());
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::EngineResult);
+    ASSERT_EQ(terminal.replacement.outcome, ReplacementOutcome::Replaced) << terminal.replacement.diagnostic.toStdString();
+    EXPECT_EQ(terminal.replacement.finalization.state, ReplacementFinalizationState::Resolved);
+    EXPECT_EQ(bytes(terminal.replacement.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes); EXPECT_EQ(bytes(config), registry);
+    SecureBuffer key(0); std::string failure;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure)) << failure;
+    std::vector<passwall::models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure)) << failure;
+    EXPECT_EQ(summaries.size(), 2u);
+}
+TEST_F(VaultReplacementEngineTest, ReadableTransientPrincipalDelegatedWorkerRejectsChangedLineage) {
+    ASSERT_NO_FATAL_FAILURE(makeReadableUnregisteredPrincipal());
+    const auto registry = bytes(config);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    // Mutate metadata in place, retaining the same physical inode.
+    ASSERT_NO_FATAL_FAILURE(sql(principal, "UPDATE vault_metadata SET vault_id=randomblob(16);"));
+    const auto changed = bytes(principal);
+    ASSERT_NE(changed, original);
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases));
+    EXPECT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::Refused);
+    EXPECT_TRUE(phases.empty());
+    EXPECT_EQ(terminal.replacement.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_TRUE(terminal.replacement.recoveryArtifact.isEmpty());
+    EXPECT_EQ(bytes(principal), changed);
+    EXPECT_EQ(bytes(source), sourceBytes); EXPECT_EQ(bytes(config), registry);
+}
+TEST_F(VaultReplacementEngineTest, ReadableTransientPrincipalDelegatedWorkerRefusesDifferentLineage) {
+    ASSERT_NO_FATAL_FAILURE(makeReadableUnregisteredPrincipal());
+    const auto registry = bytes(config);
+    const auto foreign = directory.filePath("foreign-worker.db");
+    { SecureBuffer key(0); std::string failure;
+      ASSERT_TRUE(VaultLifecycleService::createVault(foreign.toStdString(), std::string(master), key, failure)) << failure; }
+    source = foreign; sourceBytes = bytes(source);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority), terminal, phases));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome, RestoreOutcome::EngineResult);
+    EXPECT_EQ(terminal.replacement.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_FALSE(terminal.replacement.sourceAuthenticationFailed);
+    EXPECT_TRUE(terminal.replacement.diagnostic.contains("autre lignée")) << terminal.replacement.diagnostic.toStdString();
+    unchanged(); EXPECT_EQ(bytes(config), registry);
 }
 TEST_F(VaultReplacementEngineTest, WrongPasswordNeverArmsOrChangesPrincipal) {
     EXPECT_FALSE(run(nullptr, "wrong-fictitious-master"));
     SCOPED_TRACE(result.diagnostic.toStdString());
-    unchanged(); blocked();
+    unchanged();
     EXPECT_EQ(probe.exchanges, 0); EXPECT_EQ(result.outcome, ReplacementOutcome::NotReplaced);
     EXPECT_TRUE(result.sourceAuthenticationFailed);
-    EXPECT_EQ(read().replacement->phase, "prepared");
+    EXPECT_TRUE(result.recoveryArtifact.isEmpty());
 }
 TEST_F(VaultReplacementEngineTest, EmptyOwnedPasswordRefused) {
     EXPECT_FALSE(run(nullptr, "")); unchanged(); EXPECT_EQ(probe.decryptions, 0);
@@ -433,14 +963,14 @@ TEST_F(VaultReplacementEngineTest, LastCorruptedEntryAfterValidEntryPreventsExch
     SCOPED_TRACE(result.diagnostic.toStdString());
     EXPECT_EQ(probe.decryptions, 3); EXPECT_EQ(probe.exchanges, 0);
     EXPECT_FALSE(result.sourceAuthenticationFailed);
-    EXPECT_TRUE(bytes(principal) == original); blocked();
+    EXPECT_TRUE(bytes(principal) == original);
 }
 TEST_F(VaultReplacementEngineTest, AuthenticatedBusinessInvalidPlaintextNeverEngagesReplacement) {
     makeAuthenticatedBusinessInvalidSource();
     EXPECT_FALSE(run());
     EXPECT_EQ(result.outcome, ReplacementOutcome::NotReplaced);
     EXPECT_FALSE(result.sourceAuthenticationFailed); EXPECT_EQ(probe.exchanges, 0);
-    EXPECT_TRUE(bytes(principal) == original); EXPECT_TRUE(bytes(source) == sourceBytes); blocked();
+    EXPECT_TRUE(bytes(principal) == original); EXPECT_TRUE(bytes(source) == sourceBytes);
 }
 TEST_F(VaultReplacementEngineTest, FifoSourceIsRefusedWithoutBlockingOrOpeningAReplacement) {
     ASSERT_TRUE(QFile::remove(source));
@@ -448,27 +978,35 @@ TEST_F(VaultReplacementEngineTest, FifoSourceIsRefusedWithoutBlockingOrOpeningAR
     EXPECT_FALSE(run());
     EXPECT_EQ(result.outcome, ReplacementOutcome::NotReplaced);
     EXPECT_FALSE(result.sourceAuthenticationFailed); EXPECT_EQ(probe.exchanges, 0);
-    EXPECT_TRUE(bytes(principal) == original); blocked();
+    EXPECT_TRUE(bytes(principal) == original);
     EXPECT_TRUE(QFile::remove(source));
 }
 TEST_F(VaultReplacementEngineTest, ExceptionDuringAuthenticationCleansOwnedSecrets) {
     probe.throwAuth = true; EXPECT_FALSE(run()); EXPECT_EQ(probe.exchanges, 0);
-    unchanged(); EXPECT_FALSE(result.diagnostic.isEmpty()); blocked();
+    unchanged(); EXPECT_FALSE(result.diagnostic.isEmpty());
 }
-TEST_F(VaultReplacementEngineTest, CredentialAllocationFailureWipesPartialFieldsAndAllowsSafeRetry) {
+TEST_F(VaultReplacementEngineTest, CredentialAllocationFailureWipesDecryptedEntryAndAllowsSafeRetry) {
     probe.failCredentialAllocation = true;
-    EXPECT_FALSE(run());
-    EXPECT_TRUE(probe.credentialAllocationInjected); EXPECT_GE(probe.sensitiveStringCount, 4);
-    EXPECT_TRUE(probe.sensitiveStringsWiped()); EXPECT_EQ(probe.exchanges, 0);
-    EXPECT_TRUE(bytes(principal) == original); blocked();
-    const auto pending = read(); ASSERT_TRUE(pending.replacement);
-    const auto recovered = recoverPreparedReplacementForTest(
-        store(), registered.localId, pending.replacement->operationId);
-    ASSERT_EQ(recovered.finalization.state, ReplacementFinalizationState::Resolved)
-        << recovered.diagnostic.toStdString();
+    ASSERT_FALSE(run());
+    EXPECT_TRUE(probe.credentialAllocationInjected);
+    EXPECT_EQ(probe.credentialAllocationAttempts, 2);
+    // One DEK unwrap and one entry decrypt succeeded before the second entry's
+    // allocation was refused. Verify actual zero bytes before sodium_free.
+    EXPECT_EQ(probe.decryptions, 2);
+    EXPECT_EQ(probe.credentialBuffersWiped, 1);
+    EXPECT_EQ(probe.liveSecrets, 0); EXPECT_TRUE(probe.wiped);
+    EXPECT_EQ(result.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_FALSE(result.sourceAuthenticationFailed);
+    EXPECT_FALSE(probe.candidatePublished); EXPECT_EQ(probe.exchanges, 0);
+    unchanged(); EXPECT_FALSE(result.diagnostic.isEmpty());
+    // Explicit new authority and a new authentication; no recovery step.
     const auto principalPath = probe.principal;
     probe = Probe{}; probe.principal = principalPath;
     ASSERT_TRUE(run()); EXPECT_EQ(result.outcome, ReplacementOutcome::Replaced);
+    EXPECT_EQ(probe.credentialAllocationAttempts, 2);
+    EXPECT_EQ(probe.credentialBuffersWiped, 2);
+    EXPECT_EQ(probe.decryptions, 3);
+    EXPECT_TRUE(probe.cleanAtCandidatePublication); EXPECT_TRUE(probe.cleanAtExchange);
 }
 TEST_F(VaultReplacementEngineTest, SourceAliasOfPrincipalRefused) {
     source = principal; EXPECT_FALSE(run()); EXPECT_EQ(probe.decryptions, 0);
@@ -493,191 +1031,112 @@ TEST_F(VaultReplacementEngineTest, ModifiedSourceAfterAuthenticationRefused) {
 }
 TEST_F(VaultReplacementEngineTest, SourceChangedDuringSqliteCopyIsRejected) {
     probe.afterCopyStep = [&] { QFile f(source); EXPECT_TRUE(f.open(QIODevice::Append)); f.write("x"); f.close(); };
-    EXPECT_FALSE(run()); EXPECT_EQ(probe.exchanges, 0); EXPECT_TRUE(bytes(principal) == original); blocked();
+    EXPECT_FALSE(run()); EXPECT_EQ(probe.exchanges, 0); EXPECT_TRUE(bytes(principal) == original);
 }
 TEST_F(VaultReplacementEngineTest, ModifiedCandidateAfterAuthenticationRefused) {
     Control c{[&](auto p) { if (p == ReplacementCheckpoint::SourceAuthenticated) {
-        const auto r = read(); const auto path = candidatePath(r.replacement->operationId);
+        const auto path = candidatePath(result.operationId);
         QFile f(path); EXPECT_TRUE(f.open(QIODevice::Append)); f.write("x"); } return false; }};
     EXPECT_FALSE(run(&c)); EXPECT_EQ(probe.exchanges, 0); EXPECT_TRUE(bytes(principal) == original);
 }
-TEST_F(VaultReplacementEngineTest, AutomaticDisabledRequiresExplicitPrecaution) {
-    const QString missing; EXPECT_FALSE(run(nullptr, master, &missing)); unchanged();
-    EXPECT_EQ(probe.decryptions, 0); EXPECT_EQ(probe.exchanges, 0);
-}
-TEST_F(VaultReplacementEngineTest, PrecautionPrincipalDestinationRefused) {
-    EXPECT_FALSE(run(nullptr, master, &principal)); unchanged(); EXPECT_EQ(probe.exchanges, 0);
-}
-TEST_F(VaultReplacementEngineTest, PrecautionSourceDestinationRefused) {
-    EXPECT_FALSE(run(nullptr, master, &source)); unchanged(); EXPECT_EQ(probe.exchanges, 0);
-}
-TEST_F(VaultReplacementEngineTest, ExistingPrecautionNeverOverwritten) {
-    QFile f(precaution); ASSERT_TRUE(f.open(QIODevice::WriteOnly)); f.write("third-party-data"); f.close();
-    EXPECT_FALSE(run()); EXPECT_EQ(bytes(precaution), QByteArray("third-party-data")); unchanged();
-}
-TEST_F(VaultReplacementEngineTest, InaccessiblePrecautionPreventsReplacement) {
-    precaution = directory.filePath("absent/copy.db"); EXPECT_FALSE(run()); unchanged();
-}
-TEST_F(VaultReplacementEngineTest, DurablePrecautionCreatedWhilePreparedAndNeverCatalogued) {
-    Control c{[&](auto p) { if (p == ReplacementCheckpoint::PrecautionCreated) {
-        EXPECT_EQ(read().replacement->phase, "prepared"); EXPECT_TRUE(QFile::exists(precaution));
-        EXPECT_EQ(probe.liveSecrets, 0); EXPECT_TRUE(read().automaticVersions.isEmpty()); } return false; }};
-    ASSERT_TRUE(run(&c)); EXPECT_EQ(result.precaution.publication, SnapshotPublication::Published);
-    EXPECT_TRUE(read().automaticVersions.isEmpty());
-}
-TEST_F(VaultReplacementEngineTest, PrecautionPublicationFailurePreventsArm) {
-    probe.failPrecautionPublication = true; EXPECT_FALSE(run()); unchanged();
-    EXPECT_EQ(result.precaution.publication, SnapshotPublication::NotPublished);
-    EXPECT_EQ(read().replacement->phase, "prepared"); EXPECT_EQ(probe.exchanges, 0);
-}
-TEST_F(VaultReplacementEngineTest, UnconfirmedPrecautionDurabilityCannotAuthorizeReplacement) {
-    probe.failPrecautionDurability = true; EXPECT_FALSE(run()); unchanged();
-    EXPECT_EQ(result.precaution.publication, SnapshotPublication::PublishedDurabilityUnconfirmed);
-    EXPECT_TRUE(QFile::exists(precaution)); EXPECT_EQ(probe.exchanges, 0);
-    EXPECT_EQ(read().replacement->phase, "prepared");
-}
 TEST_F(VaultReplacementEngineTest, AutomaticEnabledDoesNotRequireExtraCopyOrUsualDestination) {
-    automatic(); const QString missing; ASSERT_TRUE(run(nullptr, master, &missing));
-    EXPECT_FALSE(QFile::exists(precaution)); EXPECT_TRUE(read().backupRequired);
-    EXPECT_EQ(read().backup, registered.backup);
+    ASSERT_NO_FATAL_FAILURE(automatic()); ASSERT_TRUE(run());
+    EXPECT_FALSE(QFile::exists(precaution));
+    EXPECT_TRUE(GlobalBackupPreferencesStore(globalConfig).load().valid());
 }
-TEST_F(VaultReplacementEngineTest, AutomaticEnabledDoesNotValidateAnUnusedPrecautionPath) {
-    automatic();
-    const auto unavailable = directory.filePath("missing-support/not-used.db");
-    ASSERT_TRUE(run(nullptr, master, &unavailable)); EXPECT_FALSE(QFile::exists(unavailable));
-    EXPECT_TRUE(read().backupRequired);
+TEST_F(VaultReplacementEngineTest, GenerationalPolicyRestoresWithoutAdditionalCopy) {
+    ASSERT_FALSE(QFile::exists(globalConfig));
+    ASSERT_TRUE(run())
+        << result.diagnostic.toStdString();
+    EXPECT_EQ(result.outcome, ReplacementOutcome::Replaced);
+    EXPECT_FALSE(QFile::exists(precaution));
+    EXPECT_EQ(probe.decryptions, 3); EXPECT_EQ(probe.exchanges, 1);
+    EXPECT_TRUE(probe.cleanAtExchange); EXPECT_TRUE(probe.cleanAtCandidatePublication);
+    EXPECT_EQ(bytes(source), sourceBytes); EXPECT_EQ(bytes(result.recoveryArtifact), original);
 }
-TEST_F(VaultReplacementEngineTest,
-    GenerationalPolicyIgnoresHistoricalAutomaticTrueAndRequiresPrecaution) {
-    automatic();
-    const QString missing;
-    EXPECT_FALSE(run(nullptr, master, &missing,
-        ReplacementPrecautionPolicy::Required));
-    EXPECT_TRUE(result.diagnostic.contains("obligatoire"));
-    EXPECT_EQ(probe.decryptions, 0);
-    EXPECT_EQ(probe.exchanges, 0);
-    unchanged();
-}
-TEST_F(VaultReplacementEngineTest,
-    GenerationalPolicyPublishesPrecautionDespiteHistoricalAutomaticTrue) {
-    automatic();
-    ASSERT_TRUE(run(nullptr, master, nullptr,
-        ReplacementPrecautionPolicy::Required));
-    EXPECT_EQ(result.precaution.publication, SnapshotPublication::Published);
-    EXPECT_TRUE(QFile::exists(precaution));
-    EXPECT_TRUE(read().backupRequired);
-}
-TEST_F(VaultReplacementEngineTest,
-    GenerationalPolicyPrecautionFailureNeverAuthorizesExchange) {
-    automatic();
-    probe.failPrecautionDurability = true;
-    EXPECT_FALSE(run(nullptr, master, nullptr,
-        ReplacementPrecautionPolicy::Required));
-    EXPECT_EQ(result.precaution.publication,
-        SnapshotPublication::PublishedDurabilityUnconfirmed);
-    EXPECT_EQ(probe.exchanges, 0);
-    EXPECT_EQ(read().replacement->phase, "prepared");
-    unchanged();
-}
-TEST_F(VaultReplacementEngineTest,
-    GenerationalPolicyDoesNotTreatAnExistingFileAsPrecautionProof) {
-    automatic();
+TEST_F(VaultReplacementEngineTest, GenerationalPolicyNeverTouchesUnusedPrecautionPath) {
+    ASSERT_NO_FATAL_FAILURE(automatic());
     QFile file(precaution);
     ASSERT_TRUE(file.open(QIODevice::WriteOnly));
     ASSERT_EQ(file.write("unrelated-existing-file"), 23);
     file.close();
-    EXPECT_FALSE(run(nullptr, master, nullptr,
-        ReplacementPrecautionPolicy::Required));
+    ASSERT_TRUE(run())
+        << result.diagnostic.toStdString();
+    EXPECT_EQ(result.outcome, ReplacementOutcome::Replaced);
     EXPECT_EQ(bytes(precaution), QByteArray("unrelated-existing-file"));
-    EXPECT_EQ(probe.decryptions, 0);
+    EXPECT_EQ(bytes(source), sourceBytes); EXPECT_EQ(bytes(result.recoveryArtifact), original);
+    EXPECT_EQ(probe.exchanges, 1);
+}
+TEST_F(VaultReplacementEngineTest, GenerationalPolicyStillRequiresSourceAuthentication) {
+    EXPECT_FALSE(run(nullptr, "wrong-fictitious-master"));
+    EXPECT_TRUE(result.sourceAuthenticationFailed);
+    EXPECT_EQ(result.outcome, ReplacementOutcome::NotReplaced);
     EXPECT_EQ(probe.exchanges, 0);
+    EXPECT_FALSE(QFile::exists(precaution));
     unchanged();
+}
+TEST_F(VaultReplacementEngineTest, CandidatePublicationFailurePreventsArm) {
+    probe.failCandidatePublication = true;
+    EXPECT_FALSE(run()); unchanged();
+    EXPECT_FALSE(probe.candidatePublished); EXPECT_EQ(probe.exchanges, 0);
+    EXPECT_EQ(result.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_TRUE(result.recoveryArtifact.isEmpty());
+}
+TEST_F(VaultReplacementEngineTest, UnconfirmedCandidateDurabilityPreventsArm) {
+    probe.failCandidateDurability = true;
+    EXPECT_FALSE(run()); unchanged();
+    EXPECT_TRUE(probe.candidatePublished); EXPECT_FALSE(probe.failCandidateDurability);
+    EXPECT_EQ(probe.exchanges, 0); EXPECT_EQ(result.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_TRUE(result.recoveryArtifact.isEmpty());
 }
 TEST_F(VaultReplacementEngineTest, CandidatePrivateAndDurableBeforeArm) {
     Control c{[&](auto p) { if (p == ReplacementCheckpoint::CandidateStaged) {
-        const auto r = read(); EXPECT_EQ(r.replacement->phase, "prepared");
-        EXPECT_EQ(r.replacement->candidateDigest.size(), 32);
+        EXPECT_FALSE(result.recoveryArtifact.isEmpty());
+        EXPECT_EQ(probe.exchanges, 0);
         struct stat file {}, parent {};
         EXPECT_EQ(::stat(result.recoveryArtifact.toLocal8Bit(), &file), 0);
         EXPECT_EQ(::stat(QFileInfo(result.recoveryArtifact).absolutePath().toLocal8Bit(), &parent), 0);
         EXPECT_EQ(file.st_mode & 0777, 0600u); EXPECT_EQ(parent.st_mode & 0777, 0700u);
-        EXPECT_EQ(quint64(file.st_dev), registered.file.device); } return false; }};
+        EXPECT_EQ(quint64(file.st_dev), selected.device); } return false; }};
     ASSERT_TRUE(run(&c));
 }
-TEST_F(VaultReplacementEngineTest, ArmedIsPersistentBeforeRealExchange) {
+TEST_F(VaultReplacementEngineTest, ArmedReservationPrecedesRealExchangeWithoutJournal) {
+    const auto before = bytes(config);
     Control c{[&](auto p) { if (p == ReplacementCheckpoint::BeforeExchange) {
-        const auto r = read(); EXPECT_EQ(r.replacement->phase, "armed"); blocked();
-        EXPECT_TRUE(bytes(principal) == original); } return false; }};
+        VaultOperationGuard a, b; std::string failure;
+        EXPECT_FALSE(a.tryAccess(principal.toStdString(), failure));
+        EXPECT_FALSE(b.tryAccess(result.recoveryArtifact.toStdString(), failure));
+        EXPECT_EQ(bytes(config), before); EXPECT_EQ(bytes(principal), original);
+    } return false; }};
     ASSERT_TRUE(run(&c));
-}
-TEST_F(VaultReplacementEngineTest, ReservationsCoverBothNamesAndInodesThroughExchange) {
-    probe.assertReservations = true;
-    Control c{[&](auto p) { if (p == ReplacementCheckpoint::CandidateStaged) probe.artifact = result.recoveryArtifact;
-        if (p == ReplacementCheckpoint::AfterExchange) {
-            VaultOperationGuard a, b; std::string failure;
-            EXPECT_FALSE(a.tryAccess(principal.toStdString(), failure));
-            EXPECT_FALSE(b.tryAccess(result.recoveryArtifact.toStdString(), failure));
-            EXPECT_TRUE(bytes(principal) != original); EXPECT_TRUE(bytes(result.recoveryArtifact) == original);
-        } return false; }};
-    ASSERT_TRUE(run(&c)); EXPECT_TRUE(probe.reservationsHeld);
 }
 TEST_F(VaultReplacementEngineTest, ChangedPrincipalImmediatelyBeforeExchangeRefused) {
     Control c{[&](auto p) { if (p == ReplacementCheckpoint::BeforeExchange) {
         QFile f(principal); EXPECT_TRUE(f.open(QIODevice::Append)); f.write("x"); } return false; }};
-    EXPECT_FALSE(run(&c)); EXPECT_EQ(probe.exchanges, 0); blocked();
-}
-TEST_F(VaultReplacementEngineTest, ReplacedCandidateImmediatelyBeforeExchangeRefused) {
-    Control c{[&](auto p) { if (p == ReplacementCheckpoint::BeforeExchange) {
-        EXPECT_TRUE(QFile::rename(result.recoveryArtifact, result.recoveryArtifact + ".preserved"));
-        EXPECT_TRUE(QFile::copy(source, result.recoveryArtifact)); } return false; }};
-    EXPECT_FALSE(run(&c)); EXPECT_EQ(probe.exchanges, 0); EXPECT_TRUE(bytes(principal) == original); blocked();
+    EXPECT_FALSE(run(&c)); EXPECT_EQ(probe.exchanges, 0);
 }
 TEST_F(VaultReplacementEngineTest, UnsupportedFilesystemRefusedWithoutSubstitution) {
     probe.unsupportedFs = true; EXPECT_FALSE(run()); unchanged(); EXPECT_EQ(probe.exchanges, 0);
 }
-TEST_F(VaultReplacementEngineTest, ExchangeUnsupportedLeavesOriginalAndArmedEvidence) {
-    probe.failExchange = true; EXPECT_FALSE(run()); unchanged(); blocked();
-    EXPECT_EQ(result.outcome, ReplacementOutcome::EngagedRecoveryRequired);
-    EXPECT_TRUE(QFile::exists(result.recoveryArtifact));
-}
 TEST_F(VaultReplacementEngineTest, DirectorySyncFailureAfterExchangePreservesBothVaults) {
-    probe.failDirectoryAfterExchange = true; EXPECT_FALSE(run()); blocked();
+    probe.failDirectoryAfterExchange = true; EXPECT_FALSE(run());
     EXPECT_EQ(result.outcome, ReplacementOutcome::ReplacedDurabilityUnconfirmed);
     EXPECT_TRUE(bytes(result.recoveryArtifact) == original); EXPECT_TRUE(bytes(principal) != original);
-    newProcessRecovery(ReplacementLayout::Resolved);
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(2));
 }
-TEST_F(VaultReplacementEngineTest, IdentityConfirmationSyncFailureKeepsRecoveryGate) {
-    Control c{[&](auto p) { if (p == ReplacementCheckpoint::AfterDirectorySync)
-        replacementRegistrySyncFaultForTest(config, 1); return false; }};
-    ASSERT_FALSE(run(&c)); blocked(); ASSERT_TRUE(read().replacement);
-    EXPECT_EQ(read().replacement->phase, "identity-confirmed");
-    EXPECT_EQ(result.finalization.state, ReplacementFinalizationState::IdentityUnconfirmed);
-    newProcessRecovery(ReplacementLayout::Resolved);
+TEST_F(VaultReplacementEngineTest, GlobalPreferencesPreservedWithoutRotation) {
+    ASSERT_NO_FATAL_FAILURE(automatic());
+    const auto before = bytes(globalConfig); ASSERT_TRUE(run());
+    EXPECT_EQ(bytes(globalConfig), before);
+    EXPECT_FALSE(QFileInfo::exists(directory.filePath("absent-automatic-destination")));
 }
-TEST_F(VaultReplacementEngineTest, FinalResolutionSyncFailureNeverMeansNoReplacement) {
-    Control c{[&](auto p) { if (p == ReplacementCheckpoint::AfterDirectorySync)
-        replacementRegistrySyncFaultForTest(config, 2); return false; }};
-    ASSERT_FALSE(run(&c)); EXPECT_EQ(result.outcome, ReplacementOutcome::ReplacedFinalizationPending);
-    EXPECT_EQ(result.finalization.state, ReplacementFinalizationState::SafeResolutionUnconfirmed);
-    EXPECT_TRUE(read().resolvedReplacement); EXPECT_TRUE(bytes(result.recoveryArtifact) == original);
-    newProcessRecovery(ReplacementLayout::Resolved);
-}
-TEST_F(VaultReplacementEngineTest, LocalPreferencesAndSuspensionPreservedWithoutRotation) {
-    automatic(); ASSERT_TRUE(store().suspendAutomaticBackup(registered.localId, error));
-    const auto before = read(); ASSERT_TRUE(run()); const auto after = read();
-    EXPECT_EQ(after.localId, before.localId); EXPECT_EQ(after.backup, before.backup);
-    EXPECT_EQ(after.automaticSuspended, before.automaticSuspended); EXPECT_TRUE(after.backupRequired);
-    EXPECT_EQ(after.automaticVersions, before.automaticVersions); EXPECT_EQ(after.backupEpoch, before.backupEpoch);
-    EXPECT_EQ(after.rotationAttempt, before.rotationAttempt); EXPECT_EQ(after.rotationState, before.rotationState);
-    EXPECT_EQ(after.backupAttempt, before.backupAttempt); EXPECT_EQ(after.file.path, before.file.path);
-    EXPECT_NE(after.file.inode, before.file.inode);
-}
-TEST_F(VaultReplacementEngineTest, NonemptyCatalogueAndExistingFilesSurviveRealReplacement) {
-    automatic();
+TEST_F(VaultReplacementEngineTest, ExistingBackupFileSurvivesRealReplacementWithoutLegacyCatalogue) {
+    ASSERT_NO_FATAL_FAILURE(automatic());
     const auto older = directory.filePath("older-automatic.db");
     ASSERT_TRUE(QFile::copy(source, older));
-    // Seed the pre-existing legacy catalogue contract (not a deletion receipt).
-    // The replacement below is real and must preserve both record AND file.
+    // Seed an obsolete catalogue. The real replacement must leave both the
+    // old backup file and the opaque configuration bytes untouched.
+    ASSERT_NO_FATAL_FAILURE(seedObsoleteRegistry());
     QSettings settings(config, QSettings::IniFormat);
     auto root = QJsonDocument::fromJson(settings.value("vaultRegistry/data").toByteArray()).object();
     auto records = root["vaults"].toArray(); auto record = records[0].toObject();
@@ -687,15 +1146,14 @@ TEST_F(VaultReplacementEngineTest, NonemptyCatalogueAndExistingFilesSurviveRealR
         {"device", "1"}, {"inode", "2"}, {"size", "4096"}}};
     records[0] = record; root["vaults"] = records;
     settings.setValue("vaultRegistry/data", QJsonDocument(root).toJson(QJsonDocument::Compact)); settings.sync();
-    const auto before = read(); ASSERT_EQ(before.automaticVersions.size(), 1);
-    ASSERT_TRUE(run()); EXPECT_EQ(read().automaticVersions, before.automaticVersions);
-    EXPECT_TRUE(bytes(older) == sourceBytes); EXPECT_TRUE(read().rotationAttempt.isEmpty());
+    const auto registry = bytes(config); ASSERT_TRUE(run()); EXPECT_EQ(bytes(config), registry);
+    EXPECT_TRUE(bytes(older) == sourceBytes);
 }
-TEST_F(VaultReplacementEngineTest, OldArtifactAndRecoveryReferencesRetainedAfterSuccess) {
-    ASSERT_TRUE(run()); const auto r = read(); ASSERT_FALSE(r.replacement); ASSERT_TRUE(r.resolvedReplacement);
-    EXPECT_TRUE(r.resolvedReplacement->recoveryArtifacts.contains(result.recoveryArtifact));
-    EXPECT_TRUE(bytes(result.recoveryArtifact) == original);
-    EXPECT_EQ(store().recoveryAccess(result.recoveryArtifact, error), VaultRecoveryAccess::RecoveryRequired);
+TEST_F(VaultReplacementEngineTest, OldArtifactRetainedAfterSuccessWithoutJournal) {
+    const auto registry = bytes(config); ASSERT_TRUE(run());
+    EXPECT_EQ(bytes(result.recoveryArtifact), original); EXPECT_EQ(bytes(config), registry);
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(2));
+    EXPECT_EQ(bytes(result.recoveryArtifact), original);
 }
 TEST_F(VaultReplacementEngineTest, NoSecretInPersistentEvidenceOrDiagnostics) {
     EXPECT_FALSE(run(nullptr, "wrong-fictitious-master"));
@@ -717,11 +1175,11 @@ TEST_F(VaultReplacementEngineTest, OtherIndependentVaultRemainsUsable) {
 TEST_F(VaultReplacementEngineTest, InvalidCapabilityCannotBeReplacedByAnExclusiveReservation) {
     VaultReplacementAuthorization empty; VaultOperationGuard reservation; std::string failure;
     ASSERT_TRUE(reservation.tryReserve(principal.toStdString(), failure));
-    EXPECT_FALSE(empty.replacePrincipal(principal, source, password(), precaution, result, {})); unchanged();
+    EXPECT_FALSE(empty.replacePrincipal(principal, source, password(), result, {})); unchanged();
 }
 TEST_F(VaultReplacementEngineTest, WrongBoundPrincipalRefused) {
-    auto authority = issueReplacementEngineTest(store(), registered.localId, error);
-    EXPECT_FALSE(authority.replacePrincipal(source, source, password(), precaution, result, {})); unchanged();
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    EXPECT_FALSE(authority.replacePrincipal(source, source, password(), result, {})); unchanged();
 }
 TEST_F(VaultReplacementEngineTest, CallbackCannotRedirectExchangeByMutatingCallerPrincipalPath) {
     const auto bound = principal;
@@ -731,194 +1189,369 @@ TEST_F(VaultReplacementEngineTest, CallbackCannotRedirectExchangeByMutatingCalle
         principal = unrelated;
     } return false; }};
     ASSERT_TRUE(run(&c));
-    EXPECT_EQ(read().file.path, bound); EXPECT_TRUE(bytes(bound) != original);
+    EXPECT_TRUE(bytes(bound) != original);
     EXPECT_TRUE(bytes(unrelated) == unrelatedBytes); EXPECT_TRUE(bytes(result.recoveryArtifact) == original);
 }
 TEST_F(VaultReplacementEngineTest, RevocationBeforeArmNeverExchanges) {
-    auto authority = issueReplacementEngineTest(store(), registered.localId, error);
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
     Control c{[&](auto p) { if (p == ReplacementCheckpoint::BeforeArm) authority.reset(); return false; }};
-    EXPECT_FALSE(authority.replacePrincipal(principal, source, password(), precaution, result, c.callback()));
-    unchanged(); EXPECT_TRUE(read().replacement);
+    EXPECT_FALSE(authority.replacePrincipal(principal, source, password(), result, c.callback()));
+    unchanged(); EXPECT_FALSE(authority.valid(error));
 }
 TEST_F(VaultReplacementEngineTest, CancellationBeforeArmIsNotAReplacement) {
     Control c{[](auto p) { return p == ReplacementCheckpoint::BeforeArm; }};
     EXPECT_FALSE(run(&c)); EXPECT_EQ(result.outcome, ReplacementOutcome::CancelledBeforeEngagement);
-    unchanged(); blocked();
+    unchanged();
 }
 TEST_F(VaultReplacementEngineTest, FailedAuthenticationRetainsLiveCapabilityForExplicitVerifiedAbandon) {
-    auto authority = issueReplacementEngineTest(store(), registered.localId, error);
-    EXPECT_FALSE(authority.replacePrincipal(principal, source, password("wrong-fictitious-master"), precaution, result, {}));
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    EXPECT_FALSE(authority.replacePrincipal(principal, source, password("wrong-fictitious-master"), result, {}));
     ASSERT_TRUE(authority.valid(error)); ASSERT_TRUE(authority.abandonPreparation(error));
-    EXPECT_EQ(store().recoveryAccess(principal, error), VaultRecoveryAccess::Allowed); unchanged();
+ unchanged();
 }
-TEST_F(VaultReplacementEngineTest, PreparedRecoveryAfterWrongMasterInFreshProcessAllowsNormalAuthentication) {
+TEST_F(VaultReplacementEngineTest, WrongMasterAllowsExplicitNormalAuthenticationInFreshProcess) {
     ASSERT_FALSE(run(nullptr, "wrong-fictitious-master")); ASSERT_TRUE(result.sourceAuthenticationFailed);
-    ASSERT_TRUE(read().replacement); EXPECT_EQ(read().replacement->phase, "prepared");
-    const auto op = read().replacement->operationId;
-    SecureBuffer key(0); std::string failure;
-    EXPECT_FALSE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure)); EXPECT_TRUE(key.empty());
-    QProcess fresh;
-    fresh.start(QCoreApplication::applicationFilePath(), {"--prepared-recover", config, registered.localId, op});
-    ASSERT_TRUE(fresh.waitForFinished(10000)); ASSERT_EQ(fresh.exitStatus(), QProcess::NormalExit); ASSERT_EQ(fresh.exitCode(), 0);
-    EXPECT_TRUE(key.empty()); EXPECT_FALSE(read().replacement); unchanged();
-    EXPECT_FALSE(VaultLifecycleService::unlockVault(principal.toStdString(), "wrong-fictitious-master", key, failure)); EXPECT_TRUE(key.empty());
-    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure));
-    std::vector<passwall::models::CredentialSummary> summaries;
-    ASSERT_TRUE(CredentialService::listSummaries(principal.toStdString(), key, summaries, failure)); EXPECT_EQ(summaries.size(), 3U);
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(3)); unchanged();
 }
-TEST_F(VaultReplacementEngineTest, PreparedRecoveryAfterCancellationPreservesCandidateAndRequiresNewAuthentication) {
+TEST_F(VaultReplacementEngineTest, CancellationPreservesCandidateAndRequiresNewAuthentication) {
     Control cancellation{[](auto point) { return point == ReplacementCheckpoint::BeforeArm; }};
     ASSERT_FALSE(run(&cancellation)); ASSERT_EQ(result.outcome, ReplacementOutcome::CancelledBeforeEngagement);
-    const auto pending = read(); ASSERT_TRUE(pending.replacement); ASSERT_TRUE(pending.replacement->candidate);
-    const auto artifact = pending.replacement->candidate->path; const auto artifactBytes = bytes(artifact);
-    const auto recovered = recoverPreparedReplacementForTest(store(), registered.localId, pending.replacement->operationId);
-    ASSERT_EQ(recovered.finalization.state, ReplacementFinalizationState::Resolved) << recovered.diagnostic.toStdString();
-    EXPECT_EQ(bytes(artifact), artifactBytes); unchanged(); EXPECT_FALSE(read().replacement);
-    SecureBuffer key(0); EXPECT_TRUE(key.empty()); std::string failure;
-    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure));
-    EXPECT_EQ(store().recoveryAccess(artifact, error), VaultRecoveryAccess::RecoveryRequired);
+    const auto artifact = result.recoveryArtifact; const auto artifactBytes = bytes(artifact);
+    ASSERT_FALSE(artifactBytes.isEmpty()); unchanged();
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(3));
+    EXPECT_EQ(bytes(artifact), artifactBytes); unchanged();
 }
 TEST_F(VaultReplacementEngineTest, LateCancellationAfterExchangeNeverClaimsCancellation) {
     Control c{[](auto p) { return p == ReplacementCheckpoint::AfterExchange; }};
     EXPECT_FALSE(run(&c)); EXPECT_EQ(result.outcome, ReplacementOutcome::ReplacedDurabilityUnconfirmed);
-    EXPECT_TRUE(bytes(result.recoveryArtifact) == original); blocked(); newProcessRecovery(ReplacementLayout::Resolved);
+    EXPECT_TRUE(bytes(result.recoveryArtifact) == original); ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(2));
 }
 TEST_F(VaultReplacementEngineTest, FailedAuthenticationCleansPrivateUnreferencedCandidate) {
     EXPECT_FALSE(run(nullptr, "wrong-fictitious-master"));
     EXPECT_TRUE(QDir(directory.path()).entryList({".passwall-restore-*"}, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
     VaultOperationGuard guard; std::string failure;
-    EXPECT_TRUE(guard.tryReserve(principal.toStdString(), failure)); blocked();
+    EXPECT_TRUE(guard.tryReserve(principal.toStdString(), failure));
 }
 
 class VaultReplacementCrashTest : public VaultReplacementEngineTest,
     public ::testing::WithParamInterface<ReplacementCheckpoint> {};
-TEST_P(VaultReplacementCrashTest, PersistentLayoutInNewProcessNeverRepeatsExchange) {
-    const auto point = GetParam(); crashAt(point);
-    const auto r = read(); ASSERT_TRUE(r.replacement);
+TEST_P(VaultReplacementCrashTest, FreshProcessAuthenticatesCurrentPrincipalWithoutRepeatingExchange) {
+    const auto point = GetParam(); ASSERT_NO_FATAL_FAILURE(crashAt(point));
+    const auto artifact = interruptedArtifact(); ASSERT_FALSE(artifact.isEmpty());
+    const auto retained = bytes(artifact), before = bytes(principal);
+    ASSERT_FALSE(retained.isEmpty());
     const bool exchanged = point == ReplacementCheckpoint::AfterExchange || point == ReplacementCheckpoint::AfterDirectorySync;
-    if (exchanged) {
-        EXPECT_TRUE(bytes(principal) != original); EXPECT_TRUE(bytes(r.replacement->candidate->path) == original);
-        newProcessRecovery(ReplacementLayout::Resolved);
-        EXPECT_TRUE(read().resolvedReplacement); EXPECT_FALSE(read().replacement);
-    } else {
-        EXPECT_TRUE(bytes(principal) == original);
-        newProcessRecovery(point == ReplacementCheckpoint::Armed || point == ReplacementCheckpoint::BeforeExchange
-            ? ReplacementLayout::ArmedBeforeExchange : ReplacementLayout::PreparedIntact);
-        blocked(); EXPECT_TRUE(bytes(principal) == original);
-    }
-    EXPECT_EQ(bytes(source), sourceBytes);
+    if (exchanged) { EXPECT_NE(before, original); EXPECT_EQ(retained, original); }
+    else { EXPECT_EQ(before, original); EXPECT_NE(retained, original); }
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(exchanged ? 2 : 3));
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(exchanged ? 2 : 3));
+    EXPECT_EQ(bytes(principal), before); EXPECT_EQ(bytes(artifact), retained); EXPECT_EQ(bytes(source), sourceBytes);
 }
 INSTANTIATE_TEST_SUITE_P(RealFiles, VaultReplacementCrashTest, ::testing::Values(
     ReplacementCheckpoint::SourceAuthenticated, ReplacementCheckpoint::CandidateStaged,
     ReplacementCheckpoint::BeforeArm, ReplacementCheckpoint::Armed, ReplacementCheckpoint::BeforeExchange,
     ReplacementCheckpoint::AfterExchange, ReplacementCheckpoint::AfterDirectorySync));
 
-TEST_F(VaultReplacementEngineTest, MissingCandidateAfterArmedRetainsFence) {
-    crashAt(ReplacementCheckpoint::Armed); const auto r = read();
-    ASSERT_TRUE(QFile::remove(r.replacement->candidate->path));
-    newProcessRecovery(ReplacementLayout::Unrecognized); blocked(); EXPECT_TRUE(bytes(principal) == original);
+TEST_F(VaultReplacementEngineTest, MissingCandidateAfterArmedDoesNotCauseImplicitReplacement) {
+    ASSERT_NO_FATAL_FAILURE(crashAt(ReplacementCheckpoint::Armed));
+    const auto artifact = interruptedArtifact(); ASSERT_FALSE(artifact.isEmpty());
+    ASSERT_TRUE(QFile::rename(artifact, artifact + ".kept")); const auto retained = bytes(artifact + ".kept");
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(3));
+    EXPECT_EQ(bytes(artifact + ".kept"), retained); EXPECT_FALSE(QFile::exists(artifact)); unchanged();
 }
-TEST_F(VaultReplacementEngineTest, UnexpectedPrincipalAfterExchangeRetainsFenceAndOldFile) {
-    crashAt(ReplacementCheckpoint::AfterExchange); const auto r = read();
-    ASSERT_TRUE(QFile::rename(principal, principal + ".preserved")); ASSERT_TRUE(QFile::copy(source, principal));
-    newProcessRecovery(ReplacementLayout::Unrecognized); blocked();
-    EXPECT_TRUE(bytes(r.replacement->candidate->path) == original);
+TEST_F(VaultReplacementEngineTest, RevocationAfterExchangeCannotConfirmSuccessOrRepeatExchange) {
+    auto authority = issueReadableReplacementEngineTest(principal, true, error);
+    ASSERT_TRUE(authority.valid(error));
+    Control c{[&](auto p) { if (p == ReplacementCheckpoint::AfterDirectorySync) authority.reset(); return false; }};
+    EXPECT_FALSE(runUnreadable(authority, &c)); EXPECT_EQ(probe.exchanges, 1);
+    EXPECT_EQ(result.outcome, ReplacementOutcome::ReplacedFinalizationPending);
+    EXPECT_FALSE(authority.valid(error)); EXPECT_EQ(bytes(result.recoveryArtifact), original);
+    EXPECT_EQ(bytes(source), sourceBytes);
+    ASSERT_NO_FATAL_FAILURE(authenticateCurrentInFreshProcess(2));
 }
-TEST_F(VaultReplacementEngineTest, CorruptedNewBytesAfterExchangeRetainFence) {
-    crashAt(ReplacementCheckpoint::AfterExchange);
-    QFile f(principal); ASSERT_TRUE(f.open(QIODevice::Append)); f.write("x"); f.close();
-    newProcessRecovery(ReplacementLayout::Unrecognized); blocked();
-}
-TEST_F(VaultReplacementEngineTest, CorruptedOldBytesAfterExchangeRetainFence) {
-    crashAt(ReplacementCheckpoint::AfterExchange); const auto r = read();
-    QFile f(r.replacement->candidate->path); ASSERT_TRUE(f.open(QIODevice::Append)); f.write("x"); f.close();
-    newProcessRecovery(ReplacementLayout::Unrecognized); blocked();
-}
-TEST_F(VaultReplacementEngineTest, InspectionDoesNotFinalizeOrUnlock) {
-    crashAt(ReplacementCheckpoint::AfterExchange); const auto r = read();
-    const auto inspection = VaultReplacementAuthorization::recoverReplacement(store(), registered.localId,
-        r.replacement->operationId, ReplacementRecoveryAction::Inspect);
-    EXPECT_EQ(inspection.layout, ReplacementLayout::ArmedAfterExchange); blocked();
-    EXPECT_EQ(read().replacement->phase, "armed");
-}
-TEST_F(VaultReplacementEngineTest, StaleOperationCannotResolveNewerFence) {
-    crashAt(ReplacementCheckpoint::AfterExchange);
-    const auto result = VaultReplacementAuthorization::recoverReplacement(store(), registered.localId,
-        "00000000-0000-4000-8000-000000000001", ReplacementRecoveryAction::FinalizeExchanged);
-    EXPECT_EQ(result.layout, ReplacementLayout::Unrecognized); blocked();
-}
-TEST_F(VaultReplacementEngineTest, UnreadableRegistryNeverPermitsRecovery) {
-    crashAt(ReplacementCheckpoint::AfterExchange); const auto r = read();
-    QSettings settings(config, QSettings::IniFormat); settings.setValue("vaultRegistry/data", "invalid-json"); settings.sync();
-    const auto result = VaultReplacementAuthorization::recoverReplacement(store(), registered.localId,
-        r.replacement->operationId, ReplacementRecoveryAction::FinalizeExchanged);
-    EXPECT_EQ(result.layout, ReplacementLayout::Unrecognized);
-    EXPECT_EQ(store().recoveryAccess(principal, error), VaultRecoveryAccess::Unavailable);
-}
-TEST_F(VaultReplacementEngineTest, EngagedRecoveryArmedRefusesChildStillOwningOldArtifact) {
-    crashAt(ReplacementCheckpoint::AfterExchange);
-    heldOldArtifactRefusesRecoveryUntilExit();
-}
-TEST_F(VaultReplacementEngineTest, EngagedRecoveryConfirmedRefusesChildStillOwningOldArtifact) {
-    Control fault{[&](auto point) { if (point == ReplacementCheckpoint::AfterDirectorySync)
-        replacementRegistrySyncFaultForTest(config, 1); return false; }};
-    ASSERT_FALSE(run(&fault)); ASSERT_TRUE(read().replacement);
-    ASSERT_EQ(read().replacement->phase, "identity-confirmed");
-    heldOldArtifactRefusesRecoveryUntilExit();
-}
-TEST_F(VaultReplacementEngineTest, EngagedRecoveryCrashAfterProtectedConfirmationResumesIdempotentlyInFreshProcess) {
-    crashAt(ReplacementCheckpoint::AfterExchange); const auto pending = read(); ASSERT_TRUE(pending.replacement);
-    const auto op = pending.replacement->operationId, artifact = pending.replacement->candidate->path;
-    const auto newBytes = bytes(principal), oldBytes = bytes(artifact);
-    const auto child = ::fork(); ASSERT_GE(child, 0);
-    if (child == 0) {
-        replacementCrashAfterRegistrySyncForTest(config);
-        const auto recovered = VaultReplacementAuthorization::recoverReplacement(store(), registered.localId, op,
-            ReplacementRecoveryAction::FinalizeExchanged);
-        ::_exit(recovered.finalization.state == ReplacementFinalizationState::Resolved ? 85 : 86);
+} // namespace
+
+namespace {
+// Same real exchange engine and test-only issuer, but no V1 fixture or
+// historical crypto service in the V2 setup or verification.
+class VaultV2ReplacementTest : public VaultReplacementEngineTest {
+protected:
+    static constexpr std::string_view masterV2 = "fictitious-replacement-master-v2";
+    passwall::storage::V2StateReference expected;
+    passwall::models::EntryId oldId{};
+    void SetUp() override {
+        ASSERT_GE(sodium_init(),0);
+        ASSERT_TRUE(directory.isValid());
+        for (auto format : {QSettings::NativeFormat,QSettings::IniFormat})
+            for (auto scope : {QSettings::UserScope,QSettings::SystemScope})
+                QSettings::setPath(format,scope,directory.path());
+        config=QSettings("PassWall","PassWall").fileName();
+        globalConfig=GlobalBackupPreferencesStore().fileName();
+        principal=directory.filePath("principal-v2.db");
+        source=directory.filePath("selected-v2.db");
+        probe.principal=principal;
+        VaultV2Session session;
+        std::string failure;
+        ASSERT_TRUE(session.create(principal.toStdString(),masterV2,failure)) << failure;
+        {
+            passwall::models::Credential entry;
+            entry.title="fictitious old title"; entry.username="fictitious-user";
+            entry.password="fictitious-old-secret";
+            ASSERT_TRUE(session.add(entry,failure)) << failure;
+            oldId=entry.id;
+        }
+        ASSERT_TRUE(session.evidence());
+        expected=session.evidence()->reference;
+        ASSERT_TRUE(QFile::copy(principal,source));
+        ASSERT_TRUE(QFile::setPermissions(source,QFileDevice::ReadOwner|QFileDevice::WriteOwner));
+        {
+            passwall::models::Credential entry;
+            entry.title="fictitious new title"; entry.username="fictitious-user";
+            entry.password="fictitious-new-secret";
+            ASSERT_TRUE(session.add(entry,failure)) << failure;
+        }
+        session.lock();
+        original=bytes(principal); sourceBytes=bytes(source);
     }
-    int status = 0; ASSERT_EQ(::waitpid(child, &status, 0), child); ASSERT_TRUE(WIFEXITED(status)); ASSERT_EQ(WEXITSTATUS(status), 74);
-    ASSERT_TRUE(read().replacement); EXPECT_EQ(read().replacement->phase, "identity-confirmed"); blocked();
-    newProcessRecovery(ReplacementLayout::Resolved);
-    newProcessRecovery(ReplacementLayout::Resolved); // A new process again, no cached authority or result.
-    EXPECT_FALSE(read().replacement); EXPECT_EQ(read().resolvedReplacement->operationId, op);
-    EXPECT_EQ(bytes(principal), newBytes); EXPECT_EQ(bytes(artifact), oldBytes); EXPECT_EQ(oldBytes, original);
+    bool replaceV2(bool readable=true, Control* control=nullptr, std::string_view value=masterV2) {
+        auto authority=issueV2ReplacementEngineTest(principal,readable,true,error);
+        if (!authority.valid(error)) { ADD_FAILURE() << error.toStdString(); return false; }
+        active=&probe;
+        const bool ok=authority.replacePrincipal(principal,source,password(value),result,
+            control ? control->callback() : ReplacementControl{});
+        EXPECT_EQ(probe.liveSecrets,0); EXPECT_TRUE(probe.wiped);
+        active=nullptr;
+        return ok;
+    }
+    void verifyRestored(const ReplacementResult& restored) {
+        ASSERT_EQ(restored.outcome,ReplacementOutcome::Replaced) << restored.diagnostic.toStdString();
+        EXPECT_EQ(restored.finalization.state,ReplacementFinalizationState::Resolved);
+        EXPECT_EQ(bytes(restored.recoveryArtifact),original);
+        EXPECT_EQ(bytes(source),sourceBytes);
+        VaultV2Session session;
+        std::string failure;
+        ASSERT_TRUE(session.unlock(principal.toStdString(),masterV2,failure)) << failure;
+        ASSERT_TRUE(session.evidence());
+        // In particular, restoration does not mint a new state ID or proofs.
+        EXPECT_EQ(session.evidence()->reference,expected);
+        int count=0;
+        ASSERT_TRUE(session.visitSummaries([&](const auto&) { ++count; return true; },failure)) << failure;
+        EXPECT_EQ(count,1);
+    }
+    void expectRefused() {
+        EXPECT_EQ(result.outcome,ReplacementOutcome::NotReplaced);
+        EXPECT_EQ(probe.exchanges,0);
+        EXPECT_FALSE(probe.candidatePublished);
+        EXPECT_EQ(bytes(principal),original);
+        EXPECT_EQ(bytes(source),sourceBytes);
+    }
+    void alterSource(const char* statement) {
+        ASSERT_NO_FATAL_FAILURE(sql(source,statement));
+        sourceBytes=bytes(source);
+    }
+};
+TEST_F(VaultV2ReplacementTest, OldAuthenticStateRestoredWithoutNewProofsOrLiveSecrets) {
+    ASSERT_TRUE(replaceV2()) << result.diagnostic.toStdString();
+    EXPECT_TRUE(probe.cleanAtCandidatePublication);
+    EXPECT_TRUE(probe.cleanAtExchange);
+    EXPECT_EQ(probe.decryptions,2); // envelope + one entry
+    ASSERT_NO_FATAL_FAILURE(verifyRestored(result));
 }
-TEST_F(VaultReplacementEngineTest, EngagedRecoveryConfirmedRejectsChangedCandidateDigest) {
-    Control fault{[&](auto point) { if (point == ReplacementCheckpoint::AfterDirectorySync)
-        replacementRegistrySyncFaultForTest(config, 1); return false; }};
-    ASSERT_FALSE(run(&fault)); const auto pending = read(); ASSERT_TRUE(pending.replacement);
-    ASSERT_EQ(pending.replacement->phase, "identity-confirmed"); ASSERT_EQ(pending.replacement->candidateDigest.size(), 32);
-    const auto artifact = pending.replacement->candidate->path;
-    QFile changed(principal); ASSERT_TRUE(changed.open(QIODevice::Append)); ASSERT_EQ(changed.write("x"), 1); changed.close();
-    const auto refused = VaultReplacementAuthorization::resumeFinalization(store(), registered.localId, pending.replacement->operationId);
-    EXPECT_EQ(refused.state, ReplacementFinalizationState::RecoveryRequired);
-    newProcessRecovery(ReplacementLayout::Unrecognized);
-    blocked(); EXPECT_EQ(bytes(artifact), original); EXPECT_EQ(*read().replacement, *pending.replacement);
+TEST_F(VaultV2ReplacementTest, UnreadablePrincipalRestoredOnlyWithExplicitConsent) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    auto denied=issueV2ReplacementEngineTest(principal,false,false,error);
+    EXPECT_FALSE(denied.valid(error));
+    ASSERT_TRUE(replaceV2(false)) << result.diagnostic.toStdString();
+    ASSERT_NO_FATAL_FAILURE(verifyRestored(result));
 }
-TEST_F(VaultReplacementEngineTest, EngagedRecoveryUnconfirmedReceiptNeedsFreshDurabilityBeforeAuthentication) {
-    crashAt(ReplacementCheckpoint::AfterExchange); const auto pending = read(); ASSERT_TRUE(pending.replacement);
-    const auto op = pending.replacement->operationId, artifact = pending.replacement->candidate->path;
-    const auto newBytes = bytes(principal), oldBytes = bytes(artifact);
-    replacementRegistrySyncFaultForTest(config, 2); // Confirmed identity durable; final receipt fsync fails.
-    const auto unconfirmed = VaultReplacementAuthorization::recoverReplacement(store(), registered.localId, op,
-        ReplacementRecoveryAction::FinalizeExchanged);
-    ASSERT_EQ(unconfirmed.finalization.state, ReplacementFinalizationState::SafeResolutionUnconfirmed);
-    ASSERT_TRUE(read().resolvedReplacement); EXPECT_FALSE(read().replacement);
+TEST_F(VaultV2ReplacementTest, ReadablePrincipalCannotBypassLineage) {
+    auto denied=issueV2ReplacementEngineTest(principal,false,true,error);
+    EXPECT_FALSE(denied.valid(error));
+    EXPECT_EQ(bytes(principal),original);
+}
+TEST_F(VaultV2ReplacementTest, WrongMasterIsTypedAndDoesNotPublish) {
+    EXPECT_FALSE(replaceV2(true,nullptr,"wrong-fictitious-master"));
+    EXPECT_TRUE(result.sourceAuthenticationFailed);
+    expectRefused();
+}
+TEST_F(VaultV2ReplacementTest, DeletedEntryDoesNotAuthenticate) {
+    ASSERT_NO_FATAL_FAILURE(alterSource("DELETE FROM entries;"));
+    EXPECT_FALSE(replaceV2());
+    EXPECT_FALSE(result.sourceAuthenticationFailed);
+    expectRefused();
+}
+TEST_F(VaultV2ReplacementTest, ModifiedGlobalMacDoesNotAuthenticate) {
+    ASSERT_NO_FATAL_FAILURE(alterSource("UPDATE vault_metadata SET global_mac=zeroblob(32);"));
+    EXPECT_FALSE(replaceV2());
+    EXPECT_FALSE(result.sourceAuthenticationFailed);
+    expectRefused();
+}
+TEST_F(VaultV2ReplacementTest, ModifiedSignatureDoesNotAuthenticate) {
+    ASSERT_NO_FATAL_FAILURE(alterSource("UPDATE vault_metadata SET signature=zeroblob(64);"));
+    EXPECT_FALSE(replaceV2());
+    EXPECT_FALSE(result.sourceAuthenticationFailed);
+    expectRefused();
+}
+TEST_F(VaultV2ReplacementTest, ValidGlobalProofsOverMalformedAuthenticatedEntryStillRefused) {
+    // Deliberately create a fictitious malformed entry with a valid tag AND
+    // both valid global proofs. The actual engine must validate PWC2 itself.
+    namespace v2=passwall::core::v2;
+    using passwall::core::CryptoError;
+    using passwall::storage::V2StoredContent;
+    sqlite3* db=nullptr;
+    ASSERT_EQ(sqlite3_open_v2(source.toStdString().c_str(),&db,SQLITE_OPEN_READWRITE,nullptr),SQLITE_OK);
+    {
+        std::unique_ptr<sqlite3,decltype(&sqlite3_close_v2)> connection(db,sqlite3_close_v2);
+        std::string failure;
+        ASSERT_EQ(sqlite3_exec(db,"BEGIN DEFERRED;",nullptr,nullptr,nullptr),SQLITE_OK);
+        V2StoredContent stored;
+        ASSERT_TRUE(passwall::storage::readV2StoredContent(db,stored,failure)) << failure;
+        ASSERT_EQ(sqlite3_exec(db,"COMMIT;",nullptr,nullptr,nullptr),SQLITE_OK);
+        SecureBuffer root(0), key(0), malformed(256);
+        // All zeroes: valid bucket, invalid PWC2 header and fields.
+        auto masterBytes=password(masterV2);
+        ASSERT_EQ(v2::unlockEnvelope({masterBytes.data(),masterBytes.size()},stored.metadata,root),CryptoError::None);
+        masterBytes=SecureBuffer(0);
+        ASSERT_EQ(v2::deriveSubkey(root,v2::Subkey::EntryEncryption,key),CryptoError::None);
+        passwall::core::EncryptedData encrypted;
+        {
+            auto loan=key.readAccess(); ASSERT_TRUE(loan);
+            ASSERT_EQ(passwall::core::CryptoEngine::encrypt({malformed.data(),malformed.size()},
+                v2::entryAad(stored.metadata.vaultId,oldId),loan.bytes(),encrypted),CryptoError::None);
+            ASSERT_TRUE(loan.finish());
+        }
+        v2::ContentProof proof;
+        v2::Proofs proofs;
+        ASSERT_EQ(proof.beginCreate(stored.metadata,root),CryptoError::None);
+        ASSERT_EQ(proof.append({oldId,2,encrypted.nonce,encrypted.ciphertext}),CryptoError::None);
+        ASSERT_EQ(proof.finishCreate(proofs),CryptoError::None);
+        ASSERT_EQ(sqlite3_exec(db,"BEGIN IMMEDIATE;",nullptr,nullptr,nullptr),SQLITE_OK);
+        const auto write=[&](const char* statement, const auto& first, const auto& second) {
+            sqlite3_stmt* raw=nullptr;
+            ASSERT_EQ(sqlite3_prepare_v2(db,statement,-1,&raw,nullptr),SQLITE_OK);
+            std::unique_ptr<sqlite3_stmt,decltype(&sqlite3_finalize)> q(raw,sqlite3_finalize);
+            ASSERT_EQ(sqlite3_bind_blob(raw,1,first.data(),int(first.size()),SQLITE_TRANSIENT),SQLITE_OK);
+            ASSERT_EQ(sqlite3_bind_blob(raw,2,second.data(),int(second.size()),SQLITE_TRANSIENT),SQLITE_OK);
+            ASSERT_EQ(sqlite3_step(raw),SQLITE_DONE);
+            ASSERT_EQ(sqlite3_changes(db),1);
+        };
+        ASSERT_NO_FATAL_FAILURE(write("UPDATE entries SET nonce=?,ciphertext=?;",encrypted.nonce,encrypted.ciphertext));
+        ASSERT_NO_FATAL_FAILURE(write("UPDATE vault_metadata SET global_mac=?,signature=?;",proofs.mac,proofs.signature));
+        ASSERT_EQ(sqlite3_exec(db,"COMMIT;",nullptr,nullptr,nullptr),SQLITE_OK);
+    }
+    sourceBytes=bytes(source);
+    EXPECT_FALSE(replaceV2());
+    EXPECT_EQ(probe.decryptions,2); // both global proofs passed; entry decrypted then rejected
+    EXPECT_FALSE(result.sourceAuthenticationFailed);
+    expectRefused();
+}
+TEST_F(VaultV2ReplacementTest, DifferentFamilyRefusedBeforeUnwrap) {
+    source=directory.filePath("other-family.db");
+    VaultV2Session other;
+    std::string failure;
+    ASSERT_TRUE(other.create(source.toStdString(),masterV2,failure)) << failure;
+    other.lock(); sourceBytes=bytes(source);
+    EXPECT_FALSE(replaceV2());
+    EXPECT_FALSE(result.sourceAuthenticationFailed);
+    EXPECT_EQ(probe.decryptions,0);
+    expectRefused();
+}
+TEST_F(VaultV2ReplacementTest, LegacySourceRefusedWithoutFallback) {
+    source=directory.filePath("legacy-source.db");
     SecureBuffer key(0); std::string failure;
-    replacementRegistrySyncFaultForTest(config, 1);
-    EXPECT_FALSE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure));
-    EXPECT_TRUE(key.empty()); EXPECT_NE(failure.find("Durabilité"), std::string::npos);
-    QProcess fresh;
-    fresh.start(QCoreApplication::applicationFilePath(), {"--registry-probe", config, principal, registered.localId, op, "read-no-durability", "blocked"});
-    ASSERT_TRUE(fresh.waitForFinished(10000)); ASSERT_EQ(fresh.exitStatus(), QProcess::NormalExit); ASSERT_EQ(fresh.exitCode(), 0);
-    EXPECT_TRUE(read().resolvedReplacement); EXPECT_TRUE(key.empty());
-    const auto resumed = VaultReplacementAuthorization::resumeFinalization(store(), registered.localId, op);
-    ASSERT_EQ(resumed.state, ReplacementFinalizationState::Resolved);
-    ASSERT_TRUE(VaultLifecycleService::unlockVault(principal.toStdString(), std::string(master), key, failure));
-    QProcess revalidated;
-    revalidated.start(QCoreApplication::applicationFilePath(), {"--registry-probe", config, principal, registered.localId, op, "read", "allowed"});
-    ASSERT_TRUE(revalidated.waitForFinished(10000)); ASSERT_EQ(revalidated.exitStatus(), QProcess::NormalExit); ASSERT_EQ(revalidated.exitCode(), 0);
-    EXPECT_EQ(bytes(principal), newBytes); EXPECT_EQ(bytes(artifact), oldBytes); EXPECT_EQ(oldBytes, original);
+    ASSERT_TRUE(VaultLifecycleService::createVault(source.toStdString(),std::string(masterV2),key,failure)) << failure;
+    key=SecureBuffer(0); sourceBytes=bytes(source);
+    EXPECT_FALSE(replaceV2());
+    EXPECT_FALSE(result.sourceAuthenticationFailed);
+    EXPECT_EQ(probe.decryptions,0);
+    expectRefused();
+}
+TEST_F(VaultV2ReplacementTest, LegacyPrincipalCannotUseUnknownV2LineageGrant) {
+    const auto legacy=directory.filePath("legacy-principal.db");
+    SecureBuffer key(0); std::string failure;
+    ASSERT_TRUE(VaultLifecycleService::createVault(legacy.toStdString(),std::string(masterV2),key,failure)) << failure;
+    key=SecureBuffer(0);
+    const auto before=bytes(legacy);
+    auto denied=issueV2ReplacementEngineTest(legacy,false,true,error);
+    EXPECT_FALSE(denied.valid(error));
+    EXPECT_EQ(bytes(legacy),before);
+}
+TEST_F(VaultV2ReplacementTest, CancellationBeforeArmPreservesPrincipal) {
+    Control control{[](ReplacementCheckpoint p) { return p==ReplacementCheckpoint::BeforeArm; }};
+    EXPECT_FALSE(replaceV2(true,&control));
+    EXPECT_EQ(result.outcome,ReplacementOutcome::CancelledBeforeEngagement);
+    EXPECT_EQ(probe.exchanges,0);
+    EXPECT_EQ(bytes(principal),original);
+    EXPECT_EQ(bytes(source),sourceBytes);
+    EXPECT_TRUE(probe.cleanAtCandidatePublication);
+}
+TEST_F(VaultV2ReplacementTest, SourceChangedAfterAuthenticationNeverExchanges) {
+    Control control{[&](ReplacementCheckpoint p) {
+        if (p==ReplacementCheckpoint::SourceAuthenticated) {
+            QFile changed(source);
+            if (!changed.open(QIODevice::Append) || changed.write("altered",7)!=7) ADD_FAILURE();
+        }
+        return false;
+    }};
+    EXPECT_FALSE(replaceV2(true,&control));
+    EXPECT_EQ(result.outcome,ReplacementOutcome::NotReplaced);
+    EXPECT_EQ(probe.exchanges,0);
+    EXPECT_EQ(bytes(principal),original);
+    EXPECT_EQ(bytes(source),sourceBytes+"altered");
+}
+TEST_F(VaultV2ReplacementTest, CandidateChangedAfterAuthenticationNeverExchanges) {
+    Control control{[&](ReplacementCheckpoint p) {
+        if (p==ReplacementCheckpoint::CandidateStaged) {
+            QFile changed(result.recoveryArtifact);
+            if (!changed.open(QIODevice::Append) || changed.write("altered",7)!=7) ADD_FAILURE();
+        }
+        return false;
+    }};
+    EXPECT_FALSE(replaceV2(true,&control));
+    EXPECT_EQ(result.outcome,ReplacementOutcome::NotReplaced);
+    EXPECT_EQ(probe.exchanges,0);
+    EXPECT_EQ(bytes(principal),original);
+    EXPECT_EQ(bytes(source),sourceBytes);
+}
+TEST_F(VaultV2ReplacementTest, DirectorySyncFailureAfterExchangeNeverConfirmsSuccess) {
+    probe.failDirectoryAfterExchange=true;
+    EXPECT_FALSE(replaceV2());
+    EXPECT_EQ(result.outcome,ReplacementOutcome::ReplacedDurabilityUnconfirmed);
+    EXPECT_EQ(probe.exchanges,1);
+    EXPECT_TRUE(probe.cleanAtExchange);
+    EXPECT_EQ(bytes(result.recoveryArtifact),original);
+    EXPECT_EQ(bytes(source),sourceBytes);
+}
+TEST_F(VaultV2ReplacementTest, DelegatedWorkerRestoresExactStateAndKeepsReservations) {
+    auto authority=issueV2ReplacementEngineTest(principal,true,true,error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    bool reserved=false;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority),terminal,phases,masterV2,false,&reserved));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome,RestoreOutcome::EngineResult);
+    EXPECT_TRUE(reserved);
+    ASSERT_NO_FATAL_FAILURE(verifyRestored(terminal.replacement));
+}
+TEST_F(VaultV2ReplacementTest, DelegatedWorkerRestoresUnreadablePrincipal) {
+    ASSERT_NO_FATAL_FAILURE(makeUnreadablePrincipal());
+    auto authority=issueV2ReplacementEngineTest(principal,false,true,error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority),terminal,phases,masterV2));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome,RestoreOutcome::EngineResult);
+    ASSERT_NO_FATAL_FAILURE(verifyRestored(terminal.replacement));
+}
+TEST_F(VaultV2ReplacementTest, DelegatedWorkerRejectsWrongMasterWithoutExchange) {
+    auto authority=issueV2ReplacementEngineTest(principal,true,true,error);
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    RestoreResult terminal; std::vector<ReplacementCheckpoint> phases;
+    ASSERT_NO_FATAL_FAILURE(runDelegated(std::move(authority),terminal,phases,"wrong-fictitious-master"));
+    ASSERT_TRUE(terminal.replacementStatusKnown) << terminal.diagnostic.toStdString();
+    EXPECT_EQ(terminal.outcome,RestoreOutcome::SourceAuthenticationFailed);
+    EXPECT_EQ(terminal.replacement.outcome,ReplacementOutcome::NotReplaced);
+    EXPECT_EQ(bytes(principal),original);
+    EXPECT_EQ(bytes(source),sourceBytes);
 }
 } // namespace

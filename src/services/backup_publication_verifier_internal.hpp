@@ -4,7 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Shared implementation with the historical rotation during its removal.
+// Private implementation of publication evidence verification.
 // Not a public authorization or deletion API.
 namespace passwall::services::backup_publication_detail {
 struct Fd {

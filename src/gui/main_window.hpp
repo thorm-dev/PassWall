@@ -3,6 +3,12 @@
 
 #include "core/crypto_engine.hpp"
 #include "models/credential.hpp"
+#if defined(PASSWALL_R5_LEGACY_GUI_FIXTURE) && !defined(PASSWALL_GUI_TESTING)
+#error "Historical V1 GUI fixture is test-only"
+#endif
+#ifndef PASSWALL_R5_LEGACY_GUI_FIXTURE
+#include "services/vault_v2_session.hpp"
+#endif
 #include "native/native_request_processor.hpp"
 #include "services/backup_trigger_mode.hpp"
 #include "services/backup_series_identity.hpp"
@@ -11,7 +17,6 @@
 #include <QMainWindow>
 #include <QString>
 #include <QTimer>
-#include <QJsonObject>
 #include <QPointer>
 #include <QSet>
 #ifdef Q_OS_LINUX
@@ -33,6 +38,8 @@ class MainWindow;
 }
 QT_END_NAMESPACE
 
+namespace passwall::services { struct VaultFileIdentity; enum class CredentialFailure; }
+
 #ifdef Q_OS_LINUX
 namespace passwall::services {
 class BackupJob;
@@ -40,7 +47,7 @@ class AutomaticBackupCoordinator;
 class ManualBackupOperationAdmission;
 class GenerationalBackupRotationController;
 struct GenerationalBackupRequestOffer;
-struct VaultFileIdentity;
+struct PreparedManualExportDestination;
 }
 class QCloseEvent;
 #endif
@@ -50,7 +57,6 @@ namespace passwall::gui {
 #ifdef Q_OS_LINUX
 class VaultExportDialog;
 class VaultRestoreController;
-class VaultRecoveryController;
 struct GenerationalCrudPreparation;
 class GlobalBackupPreferencesController;
 class GenerationalBackupStatusController;
@@ -62,11 +68,6 @@ class MainWindow : public QMainWindow, public native::NativeVaultAccess {
 public:
     explicit MainWindow(QWidget* parent = nullptr);
 #ifdef PASSWALL_GUI_TESTING
-    // Production selects Generational exclusively. Historical remains
-    // constructible only by GUI fixtures that still verify the legacy
-    // recovery and export guarantees during their transition.
-    [[nodiscard]] static std::unique_ptr<MainWindow>
-        createForHistoricalTests(QWidget* parent = nullptr);
     // GUI integration fixtures may use the reduced grouping delay and their
     // explicit fictitious installation identity.
     [[nodiscard]] static std::unique_ptr<MainWindow>
@@ -96,34 +97,33 @@ public:
     // it confirms accessible cleanup,
     // not erasure of historical Qt/kernel copies. No unlock operation.
     void requestExternalLock(std::function<void(bool)> completion);
-    // Internal 6A preparation entry point, also used by the restoration GUI.
-    // Does not replace a file. Owner-thread only.
-    // The only production issuer is this real cleanup/acknowledgement path.
-    void requestReplacementAuthorization(const QString& localId,
-        std::function<void(services::VaultReplacementAuthorization, QString)> completion,
-        std::shared_ptr<services::ManualBackupOperationAdmission> admission = {},
-        QString admittedVaultPath = {});
+#ifdef PASSWALL_GUI_TESTING
+    // Test-only explicit readable selection through the real transient issuer.
+    void requestReadableReplacementForTest(const QString& path,
+        std::function<void(services::VaultReplacementAuthorization, QString)> completion);
+#endif
 #ifdef Q_OS_LINUX
+    // Called once by main() before the window is shown; owns even a refused facade.
+    void adoptPreparedRestoreJob(std::unique_ptr<services::RestoreJob> job);
+    [[nodiscard]] bool restoreWorkerAvailable(QString& error) const;
     // Internal execution API used by the restoration GUI/tests. Only an authority issued by THIS
     // MainWindow can be consumed. Returned facade remains owned by the window.
     services::RestoreJob* startReplacementOperation(services::VaultReplacementAuthorization,
-        const QString& source, core::SecureBuffer password, const QString& precaution,
+        const QString& source, core::SecureBuffer password,
         QString* startError = nullptr);
-    // Recovery admission is distinct from replacement issuance. Always locks,
-    // waits for actual cleanup, then performs secretless proof I/O off-thread.
-    void requestReplacementRecovery(const QString& localId, const QString& operationId,
-        services::ReplacementRecoveryAction,
-        std::function<void(services::ReplacementRecoveryResult)>);
 #endif
     [[nodiscard]] native::NativeRequestResponse handleNativeRequest(
-        const QJsonObject& request);
+        const native::NativeRequest& request);
 
     [[nodiscard]] native::VaultLease acquireLease() const noexcept override;
     [[nodiscard]] bool isLeaseCurrent(
         const native::VaultLease& lease) const noexcept override;
-    [[nodiscard]] native::VaultAccessResult copySummaries(
+    [[nodiscard]] native::VaultAccessResult visitSummaries(
         const native::VaultLease& lease,
-        std::vector<models::CredentialSummary>& output) override;
+        const native::NativeVaultAccess::SummaryVisitor& visitor) override;
+    [[nodiscard]] native::VaultAccessResult loadCredentialIf(
+        const native::VaultLease&, const models::EntryId&,
+        const native::NativeVaultAccess::SummaryVisitor&, models::Credential&) override;
     [[nodiscard]] native::VaultAccessResult loadCredential(
         const native::VaultLease& lease,
         const models::EntryId& entryId,
@@ -135,6 +135,12 @@ signals:
     void vaultSessionInvalidated();
     void vaultEditorsMustClose();
     void lifecycleSecretsCleared();
+#ifndef PASSWALL_R5_LEGACY_GUI_FIXTURE
+    // Public, volatile evidence only. The coordinator is updated directly
+    // before notifying other observers of a confirmed business commit.
+    void vaultV2Committed(QString path, passwall::services::CredentialMutation mutation,
+        quint64 generation, passwall::services::VaultV2Session::Evidence evidence);
+#endif
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -155,24 +161,21 @@ private:
 #endif
 #ifdef Q_OS_LINUX
     friend class VaultRestoreController; // Coordinates the real issuer; never a friend of Authorization.
-    friend class VaultRecoveryController;
-    VaultRecoveryController* recoveryController_ = nullptr;
-    std::shared_ptr<std::atomic<bool>> recoveryAdmission_;
-    QSet<QString> recoveryUnconfirmed_; // Visible receipts never upgrade failed GUI results.
     void restoreVault();
     bool replacementMatchesSelection(const services::VaultReplacementAuthorization&,
-        const services::VaultRegistration&) const noexcept;
+        const services::VaultFileIdentity&) const noexcept;
     VaultRestoreController* restoreController_ = nullptr;
 #endif
     void chooseCreatePath();
     void chooseUnlockPath();
     void createVault();
     void unlockVault();
-    void registerAuthenticatedVault(const QString& path);
+    void registerAuthenticatedVault(const QString& path,
+        const services::VaultFileIdentity& authenticatedIdentity);
     bool persistUiPreference(const QString& key, const QVariant& value);
 
     void showUnlockedVault();
-    enum class LockReason { Security, ReplacementPreparation };
+    enum class LockReason { Security, ReplacementPreparation, VaultFailure };
     void lockVault(LockReason reason = LockReason::Security);
     void requestLock(std::function<void(bool)> completion, LockReason reason);
 
@@ -183,6 +186,7 @@ private:
     void deleteCredential();
 
     void showError(const QString& message);
+    void reportCredentialFailure(services::CredentialFailure failure, bool native = false);
     void clearPasswordFields();
     void clearCredentials();
 
@@ -195,20 +199,27 @@ private:
     [[nodiscard]] bool externalLockBlocksAccess() const noexcept;
     void updateSessionAccessUi();
     [[nodiscard]] bool isFullyLocked() const;
-    [[nodiscard]] bool recoveryAllowsCurrentSession() const noexcept;
     void revokeReplacement() noexcept;
+    void requestReplacementAuthorizationImpl(
+        std::function<void(services::VaultReplacementAuthorization, QString)> completion,
+        std::shared_ptr<services::ManualBackupOperationAdmission> admission,
+        QString admittedVaultPath,
+        std::optional<services::VaultPhysicalFileIdentity> unreadable, bool unknownLineageConfirmed,
+        std::optional<services::VaultFileIdentity> readable, bool replacementConfirmed);
+    static bool observeReplacementPrincipal(const QString&, services::VaultPhysicalFileIdentity&, QString&);
+    static bool observeReadableReplacementPrincipal(const QString&, services::VaultFileIdentity&, QString&);
     void updateInactivityTimer();
     [[nodiscard]] bool beginUnlockedSession() noexcept;
     [[nodiscard]] native::VaultAccessResult leaseFailureResult(
         const native::VaultLease& lease) const noexcept;
-    static void clearSummaryOutput(
-        std::vector<models::CredentialSummary>& output) noexcept;
 
 #ifdef Q_OS_LINUX
     void exportVault();
     void updateExportAction();
     [[nodiscard]] bool exportAuthorizationCurrent(native::VaultLease lease, const QString& source);
     [[nodiscard]] bool hasOpenCredentialEditor() const;
+    void admitVaultExport(native::VaultLease, const QString& source, const QString& destination,
+        const services::PreparedManualExportDestination* prepared);
     void startVaultExport(const QString& source, const QString& destination,
         std::shared_ptr<services::ManualBackupOperationAdmission> admission);
     void cancelVaultExport();
@@ -256,10 +267,34 @@ private:
     int autoLockMinutes_ = 1;
 
     Ui::MainWindow* ui_;
+#ifdef PASSWALL_R5_LEGACY_GUI_FIXTURE
     core::SecureBuffer dataKey_{0};
+#else
+    std::shared_ptr<services::VaultV2Session> sessionV2_ =
+        std::make_shared<services::VaultV2Session>();
+    void notifyV2Commit(services::CredentialMutation mutation) noexcept;
+#endif
+    [[nodiscard]] bool businessSessionUnlocked() const noexcept;
+    void clearBusinessSession() noexcept;
+    [[nodiscard]] bool businessOperationInProgress() const noexcept;
+    void finishBusinessOperation();
+    // No runtime V1/V2 selector. Old GUI fixture binary only exists for the
+    // R5c backup/restore regression migration; never distributed.
+#ifdef PASSWALL_R5_LEGACY_GUI_FIXTURE
+    static constexpr auto guiVaultSchemaVersion = storage::VaultSchemaVersion::V1;
+#else
+    static constexpr auto guiVaultSchemaVersion = storage::VaultSchemaVersion::V2;
+#endif
+    [[nodiscard]] bool businessVisit(const native::NativeVaultAccess::SummaryVisitor&,
+        std::string&, services::CredentialFailure*, bool* = nullptr);
+    [[nodiscard]] bool businessGet(const models::EntryId&, models::Credential&,
+        std::string&, services::CredentialFailure*, bool* = nullptr);
+
 
     QString vaultPath_;
-    std::vector<models::CredentialSummary> credentialSummaries_;
+    static constexpr std::size_t CredentialPageSize = 32;
+    std::size_t credentialPage_ = 0;
+    std::uint64_t credentialRefreshGeneration_ = 0;
     // La valeur 0 est invalide et force un échec fermé après un éventuel
     // débordement. Toute transition de session valide porte une génération
     // non nulle et différente de la précédente.
@@ -276,6 +311,8 @@ private:
     std::weak_ptr<services::VaultReplacementAuthorization::State> replacement_;
     std::uint64_t replacementGeneration_ = 1; // Also changes on repeated locks.
 #ifdef Q_OS_LINUX
+    QPointer<services::RestoreJob> preparedRestoreJob_;
+    bool preparedRestoreMode_ = false;
     QPointer<services::RestoreJob> restoreJob_;
     bool restoreSecretsPending_ = false;
     void completeRestoreCleanup();

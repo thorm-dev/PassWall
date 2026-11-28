@@ -1,11 +1,10 @@
 #pragma once
 
 #include "services/backup_trigger_mode.hpp"
+#include "services/v2_backup_authority.hpp"
 #include "services/backup_destination_preparer.hpp"
 #include "services/vault_preferences_store.hpp"
-#include <QMap>
 #include <QPointer>
-#include <QSet>
 #include <QTimer>
 #include <atomic>
 #include <memory>
@@ -52,6 +51,9 @@ struct MutationBackupPublicationReceipt {
     GenerationalBackupRequestKind kind = GenerationalBackupRequestKind::CrudGeneration;
     quint64 sessionGeneration = 0;
     std::optional<GenerationalBackupRotationContext> rotationContext;
+    // Exact authenticated V2 source watermark, not the request ordinal.
+    std::optional<quint64> coveredV2Generation;
+    std::optional<backup_protocol_v2::ConfirmedPublication> v2Proof;
     bool operator==(const MutationBackupPublicationReceipt&) const = default;
 };
 
@@ -83,7 +85,24 @@ struct GenerationalBackupSuspensionState {
     bool resumeRequested = false;
     bool workerAlive = false;
     QString diagnostic;
+    // A normal retry must not silently adopt a new cryptographic baseline.
+    bool requiresContinuityRecovery = false;
     bool operator==(const GenerationalBackupSuspensionState&) const = default;
+};
+
+// Historical obligation whose coverage could not be established. This is
+// deliberately NOT a schedulable need or proof of coverage. One aggregate
+// per physical source for the lifetime of the coordinator. The new baseline
+// identifies the scope of subsequent confirmed V2 watermarks only.
+struct V2CoverageGap {
+    VaultFileIdentity vault;
+    quint64 latestUnprovenMutationGeneration = 0;
+    quint64 latestUnprovenSessionGeneration = 0;
+    std::optional<quint64> latestUnprovenV2Generation;
+    quint64 baselineAdmission = 0;
+    quint64 baselineV2Generation = 0;
+    bool baselinePublished = false;
+    bool operator==(const V2CoverageGap&) const = default;
 };
 
 // Transient close-drain presentation for the generational engine. A drain is
@@ -104,6 +123,7 @@ struct GenerationalShutdownDrainState {
     bool requestPending = false;
     quint64 latestMutationGeneration = 0;
     QString diagnostic;
+    bool priorV2CoverageIndeterminate = false;
     bool operator==(const GenerationalShutdownDrainState&) const = default;
 };
 
@@ -159,13 +179,19 @@ struct BackupUserOperationAdmission {
     QString diagnostic;
 };
 
-// Short-lived owner-thread arbitration only. It is neither a replacement
-// authority nor a substitute for VaultOperationGuard. In Generational mode it
-// prevents a later automatic request from overtaking a manual operation while
-// that operation performs the real lock/cleanup and acquires its exclusive
-// kernel reservation. The final consumer must still acquire and validate that
-// reservation. The capability is move-only and releases its arbitration slot
-// by RAII on every refusal/cancellation path.
+// Public, non-authorizing result of destination preflight. The caller runs
+// VaultSnapshotService::inspectDestinationDirectory outside the GUI/lock
+// cleanup stack, then binds the chosen path and directory at admission.
+// The V2 worker independently revalidates both before publication.
+struct PreparedManualExportDestination {
+    QString path;
+    SnapshotDirectoryIdentity directory;
+};
+
+// Move-only owner-thread arbitration. V1 fixtures acquire the exclusive guard
+// at hand-off; V2 export owns the actual guard from admission, before lock.
+// RAII releases an unstarted admission, while a launched V2 export retains
+// its exclusion via the independent supervisor until actual termination.
 class ManualBackupOperationAdmission final {
 public:
     ManualBackupOperationAdmission() noexcept = default;
@@ -175,8 +201,10 @@ public:
     ManualBackupOperationAdmission(ManualBackupOperationAdmission&&) noexcept;
     ManualBackupOperationAdmission& operator=(ManualBackupOperationAdmission&&) noexcept;
     [[nodiscard]] bool valid() const noexcept;
-    // Narrow export hand-off: acquires the real exclusive reservation and
-    // transfers it directly to BackupJob without exposing the raw guard.
+    // Narrow export hand-off: V1 fixtures acquire the exclusive guard here.
+    // V2 transfers the guard and exact public authority captured at admission
+    // BEFORE ordinary lock; start is refused unless that lock was confirmed.
+    // The supervisor retains physical and logical exclusion until termination.
     [[nodiscard]] bool startExport(BackupJob&, const QString& source,
         const QString& destination, QString& error);
 
@@ -214,31 +242,46 @@ struct MutationBackupResult {
     // synthesize Published from a path or a visible file.
     std::optional<BackupResult> confirmedPublicationResult;
     bool workerTerminated = false;
+    std::optional<quint64> coveredV2Generation;
+    // coveredV2Generation only refers to the current authenticated baseline,
+    // never to the obligations retained in this historical gap.
+    std::optional<V2CoverageGap> priorV2Coverage;
+    bool v2RecoveryPublication = false;
 };
 
 // Owner-thread Qt coordinator. No key, credential, unbounded retry loop or
 // copy engine; only in-memory grouping/coordination timers and generations live here.
-// Registry/preflight work runs only from deferred dispatch, never from
+// Destination preflight runs only from deferred dispatch, never from
 // lockVault's cleanup/acknowledgement stack. Copy I/O belongs to the worker.
 class AutomaticBackupCoordinator final : public QObject {
     Q_OBJECT
 public:
-    explicit AutomaticBackupCoordinator(QObject* parent = nullptr);
-    AutomaticBackupCoordinator(VaultPreferencesStore store, QString worker, QObject* parent = nullptr);
-    AutomaticBackupCoordinator(VaultPreferencesStore store, QString worker,
-        int mutationGroupingDelayMs, QObject* parent = nullptr);
-    AutomaticBackupCoordinator(VaultPreferencesStore store, QString worker,
-        int mutationGroupingDelayMs, int mutationContentionWaitMs,
+    AutomaticBackupCoordinator(QString worker, int mutationGroupingDelayMs,
+        int mutationContentionWaitMs, BackupTriggerMode triggerMode,
         QObject* parent = nullptr);
-    // Test/integration boundary for the not-yet-enabled generational engine.
-    // Production constructors above remain permanently Historical.
-    AutomaticBackupCoordinator(VaultPreferencesStore store, QString worker,
-        int mutationGroupingDelayMs, int mutationContentionWaitMs,
-        BackupTriggerMode triggerMode, QObject* parent = nullptr);
     ~AutomaticBackupCoordinator() override;
-    void trackVault(const VaultRegistration& registration);
+    // Identity supplied by an authenticated session, independent of the
+    // legacy registry.
+    void trackAuthenticatedVault(const VaultFileIdentity& identity);
+    // Explicit, one-way V2 composition, before any tracking. The session owner
+    // must keep its shared_ptr; coordinator/supervisor only borrow via weak_ptr.
+    // Call trackV2Session after full admission; route EVERY synchronous commit,
+    // even when it reports that coverage is suspended pending explicit recovery.
+    // requestPendingMutationsForLock must precede ordinary secret cleanup.
+    [[nodiscard]] bool bindV2Session(const std::shared_ptr<VaultV2Session>&);
+    [[nodiscard]] bool trackV2Session(QString& error);
+    void observeV2Commit(const QString& path, quint64 generation,
+        const VaultV2Session::Evidence& evidence);
+    void trackReadOnlyVault(const VaultFileIdentity& identity);
     void stopModificationGrouping();
     void requestPendingMutationsForLock(const QString& path);
+    // Integrated owner-thread lock: retain public authority without emitting
+    // observers, erase session secrets, then settle/queue the existing needs.
+    // The GUI must already have revoked its Native/UI authorization gate.
+    void lockBoundV2Session(const QString& path, bool vaultFailure);
+    // Wake deferred offers only after the actual business transaction ended.
+    void boundV2OperationSettled();
+    void suspendForVaultFailure(const QString& path);
     // Integration owners call this before exposing a real generational
     // session. Until an authoritative Valid result is applied, CRUD needs are
     // retained but no request is offered and no artificial failure is emitted.
@@ -255,6 +298,11 @@ public:
     // once. No worker is started by this method.
     [[nodiscard]] bool resumeGenerationalBackup(
         const QString& vaultPath, QString& error);
+    // Distinct explicit consent after a full NEW admission. Never call this
+    // automatically or as a fallback from ordinary resume. A successful call
+    // queues a new baseline, not a proof of coverage of older obligations.
+    [[nodiscard]] bool resumeV2AfterContinuityLoss(const QString& vaultPath, QString& error);
+    [[nodiscard]] std::optional<V2CoverageGap> v2CoverageGap(const VaultFileIdentity&) const;
     // Explicit fresh generation from the current authenticated vault. A
     // scheduled CRUD batch is accelerated rather than duplicated. The same
     // preparation, reservation, worker and publication proof are used.
@@ -267,10 +315,11 @@ public:
     [[nodiscard]] BackupUserOperationAdmission admitUserOperation(
         BackupUserOperation operation, const QString& vaultPath) const;
     // Atomic owner-thread arbitration boundary used immediately before a
-    // manual operation starts its lock/reservation transition. Historical mode
-    // returns a neutral capability and therefore preserves production behavior.
+    // manual operation starts its lock/reservation transition. V2 export
+    // acquires its actual exclusive reservation and public anchor here.
     [[nodiscard]] ManualBackupOperationAdmission acquireUserOperation(
-        BackupUserOperation operation, const QString& vaultPath, QString& error);
+        BackupUserOperation operation, const QString& vaultPath, QString& error,
+        std::optional<PreparedManualExportDestination> exportDestination = {});
     // A request token is single-use and only its matching active attempt may
     // settle a mutation generation.
     [[nodiscard]] bool markMutationBackupStarted(
@@ -299,10 +348,6 @@ public:
     [[nodiscard]] bool failMutationBackupPreparation(
         quint64 requestId, const QString& path, quint64 generation,
         QString diagnostic);
-    void requestForLockedVault(const QString& path);
-    void resumeAutomaticBackup(const QString& localId);
-    void setPaused(bool paused);
-    void retryPending(); // Event-driven only: editor closed, operation ended, resumed.
     void cancel(); // Explicit voluntary cancellation suspends subsequent attempts.
     // Owner-thread progressive close boundary for the injectable generational
     // engine. Unlike shutdown(), this does not cancel workers or discard
@@ -318,13 +363,9 @@ public:
         { return generationalShutdownDrainState_; }
     void shutdown();
     [[nodiscard]] bool isActive() const noexcept;
-    // Owner-thread, read-only presentation. A pending resume is not a result
-    // and an active child retains its reservation even after finished(Unknown).
-    [[nodiscard]] QString activeVaultId() const { return isActive() ? activeId_ : QString{}; }
-    [[nodiscard]] bool resumePending(const QString& id) const { return resumes_.contains(id); }
-    [[nodiscard]] bool isPaused() const noexcept { return paused_; }
     [[nodiscard]] bool isClosing() const noexcept { return closing_; }
     [[nodiscard]] bool canClose() const noexcept { return closeReady_; }
+    [[nodiscard]] bool requiresV2Publication() const noexcept { return v2Mode_; }
     [[nodiscard]] BackupTriggerMode triggerMode() const noexcept { return triggerMode_; }
     [[nodiscard]] bool modificationGroupingPending() const noexcept
         { return mutationGroupingTimer_.isActive(); }
@@ -334,13 +375,8 @@ public:
     [[nodiscard]] bool mutationContentionPending() const noexcept
         { return waitingMutationBatch_.has_value(); }
 signals:
-    void notification(QString localId, QString message);
-    void completed(QString localId, passwall::services::BackupResult result);
-    void copyConfirmed(QString localId, passwall::services::BackupResult result);
-    void rotationCompleted(QString localId, passwall::services::RotationResult result);
     void activityChanged(bool active);
     void closeReady();
-    void deferred(QString localId);
     // A request is not a started or successful backup.
     void generationalBackupRequested(passwall::services::GenerationalBackupRequestOffer offer);
     // Revocation only invalidates an unstarted token. It is not a backup result.
@@ -367,6 +403,11 @@ private:
         QByteArray vaultId;
         quint64 resumeEpoch = 0;
         std::optional<GenerationalBackupRotationContext> rotationContext;
+        // The worker/token keep path immutable; only future needs follow a
+        // later authenticated observation of the same physical file.
+        QString relocatedPath;
+        bool sourceSafetyInvalidated = false;
+        std::optional<quint64> v2SourceGeneration;
     };
     struct GenerationalSuspension {
         QString path;
@@ -382,12 +423,37 @@ private:
             GenerationalBackupSuspensionReason::Failed;
         QString diagnostic;
         bool resumeRequested = false;
+        bool requiresVerifiedSession = false;
+        std::optional<quint64> latestV2SourceGeneration;
     };
     struct ManualOperationRecord {
         quint64 id = 0;
         std::shared_ptr<ManualBackupOperationAdmission::State> state;
     };
+    struct V2Context {
+        VaultFileIdentity identity;
+        std::shared_ptr<V2BackupAuthority> authority;
+        quint64 admission = 0;
+        bool live = false;
+        // New authenticated admission tracking needs only, without an anchor.
+        // The previous admission number remains available for consent checks.
+        quint64 recoveryAdmission = 0;
+    };
+    void trackIdentity(const VaultFileIdentity& identity);
+    [[nodiscard]] std::shared_ptr<V2Context> v2ContextFor(const VaultFileIdentity&) const;
+    [[nodiscard]] bool hasV2Need(const VaultFileIdentity&) const;
+    void pruneV2Contexts();
+    void revokeV2Contexts(const QString& path);
+    [[nodiscard]] bool markMutationBackupStartedInternal(quint64 requestId, const QString& path,
+        quint64 generation, QString destination);
+    void suspendV2Tracking(const QString& path);
+    void suspendV2Continuity(const VaultFileIdentity&);
+    void retainUnobservedV2Need();
+    [[nodiscard]] bool captureV2Lock(const QString& path, quint64* deferredCommit = nullptr);
+    void queuePendingMutationsForLock(const QString& path);
+    void removeCoveredV2Needs(const MutationBatch&, quint64 covered);
     void beginModificationSession(const VaultFileIdentity& identity);
+    void relocateAuthenticatedNeeds(const VaultFileIdentity& identity);
     void observeCommittedMutation(const QString& path, quint64 commitGeneration);
     [[nodiscard]] std::optional<MutationBatch> takeScheduledMutationBatch(
         const QString& expectedPath = {});
@@ -402,7 +468,8 @@ private:
         quint64 device, quint64 inode) const;
     void retainSuspendedNeed(const MutationBatch& batch);
     void suspendGenerationalBackup(const MutationBatch& failed,
-        MutationBackupOutcome outcome, const QString& diagnostic);
+        MutationBackupOutcome outcome, const QString& diagnostic,
+        bool requiresVerifiedSession = false);
     void publishSuspension(const GenerationalSuspension& suspension);
     void clearSuspensionAfterPublishedResume(const MutationBatch& completed);
     [[nodiscard]] GenerationalBackupRequestOffer offerFor(
@@ -436,24 +503,15 @@ private:
         std::optional<MutationBackupPublicationReceipt> publication = {},
         bool workerTerminated = false);
     void superviseGenerationalJob(BackupJob* job, quint64 requestId);
-    void dispatch();
-    void schedulePending();
-    void fail(const QString& id, const QString& message);
-    [[nodiscard]] bool usesHistoricalTrigger() const noexcept
-        { return triggerMode_ == BackupTriggerMode::Historical; }
     [[nodiscard]] bool usesGenerationalTrigger() const noexcept
         { return triggerMode_ == BackupTriggerMode::Generational; }
     const BackupTriggerMode triggerMode_;
-    VaultPreferencesStore store_;
     QString worker_;
-    QString activeId_;
-    QMap<QString, QString> known_; // path -> local id, automatic only
-    QMap<QString, QString> pending_; // local id -> source
-    QSet<QString> resumes_, notified_, deferredIds_;
     QPointer<BackupJob> job_;
     QTimer mutationGroupingTimer_;
     QTimer mutationContentionTimer_;
     QSocketNotifier* reservationReleaseNotifier_ = nullptr;
+    std::optional<VaultFileIdentity> readOnlyVault_; // Explicit copy only, never a mutation session.
     QString modificationSessionPath_;
     QByteArray modificationSessionVaultId_;
     quint64 modificationSessionDevice_ = 0;
@@ -464,6 +522,7 @@ private:
     quint64 backupGeneration_ = 0;
     quint64 mutationGeneration_ = 0; // Latest actual committed mutation ordinal.
     quint64 scheduledMutationGeneration_ = 0;
+    std::optional<quint64> scheduledV2SourceGeneration_;
     quint64 scheduledSessionGeneration_ = 0;
     quint64 minimumCommitGeneration_ = 0;
     quint64 lastAcceptedCommitGeneration_ = 0;
@@ -486,12 +545,15 @@ private:
     std::optional<GenerationalOperationState> mutationWorkerState_;
     std::optional<GenerationalOperationState> lastGenerationalOperationState_;
     bool mutationJobSettled_ = false;
-    std::shared_ptr<bool> normalInterruption_;
-    bool paused_ = false, queued_ = false, closing_ = false, closeReady_ = false;
+    bool v2Mode_ = false;
+    bool v2ContinuityTransition_ = false;
+    std::weak_ptr<VaultV2Session> v2Session_;
+    QVector<std::shared_ptr<V2Context>> v2Contexts_;
+    QVector<V2CoverageGap> v2CoverageGaps_;
+    std::shared_ptr<V2Context> currentV2Context_;
+    bool closing_ = false, closeReady_ = false;
     bool mutationDispatchQueued_ = false;
     bool mutationContentionCycle_ = false;
-    bool voluntaryCancellation_ = false;
-    bool unconfirmedRotationStop_ = false;
     bool generationalShutdownDrainRequested_ = false;
     QString generationalShutdownDrainFailure_;
     GenerationalShutdownDrainState generationalShutdownDrainState_;

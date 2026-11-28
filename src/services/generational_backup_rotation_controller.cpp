@@ -47,17 +47,21 @@ bool inMemoryPublicationValid(const MutationBackupResult& result)
         return false;
     const auto& receipt = *result.publication;
     const auto& publication = *result.confirmedPublicationResult;
-    return receipt.requestId == result.requestId
+    return (!receipt.v2Proof || (receipt.coveredV2Generation && result.coveredV2Generation
+            && receipt.coveredV2Generation == result.coveredV2Generation
+            && receipt.v2Proof->coveredGeneration == *result.coveredV2Generation
+            && receipt.v2Proof->token == result.requestId))
+        && receipt.requestId == result.requestId
         && receipt.generation == result.generation
         && receipt.kind == result.kind
         && receipt.sessionGeneration == result.sessionGeneration
         && receipt.vaultPath == result.vaultPath
         && publication.outcome == BackupOutcome::Published
         && publication.receipt
-        && publication.receipt->permitsDeletion()
+        && publication.receipt->permitsPublication()
         && publication.publishedPath == receipt.destination
         && *publication.receipt == receipt.evidence
-        && receipt.evidence.permitsDeletion();
+        && receipt.evidence.permitsPublication();
 }
 
 bool configurationMatches(const GenerationalBackupRotationContext& context,
@@ -182,7 +186,8 @@ void GenerationalBackupRotationController::consumePublication(
 {
     if (QThread::currentThread() != thread() || !coordinator_
         || coordinator_->triggerMode() != BackupTriggerMode::Generational
-        || !inMemoryPublicationValid(result))
+        || !inMemoryPublicationValid(result)
+        || (coordinator_->requiresV2Publication() && !result.publication->v2Proof))
         return;
     if (acceptedRequestIds_.contains(result.requestId))
         return;
@@ -191,6 +196,11 @@ void GenerationalBackupRotationController::consumePublication(
     } catch (...) {
         reject(result, QStringLiteral(
             "Mémorisation du jeton de rotation impossible."));
+        return;
+    }
+    if (!result.publication->evidence.permitsDeletion()) {
+        reject(result, QStringLiteral(
+            "Sauvegarde confirmée, mais métadonnées du support insuffisantes pour supprimer les anciennes générations."));
         return;
     }
     if (!result.publication->rotationContext) {
@@ -280,6 +290,7 @@ void GenerationalBackupRotationController::startNext()
                     request.publication =
                         *work->publication.confirmedPublicationResult;
                     request.control = {Work::stop, work.get()};
+                    request.v2Proof = receipt.v2Proof;
                     result = BackupSeriesRotationService::rotate(request);
                     if (work->configurationInvalidated.load(
                             std::memory_order_acquire))

@@ -1,5 +1,6 @@
 #include "services/vault_lifecycle_service.hpp"
 #include "services/credential_service.hpp"
+#include "services/vault_preferences_store.hpp"
 #include "storage/vault_storage.hpp"
 #include "storage/sqlite_connection_config.hpp"
 
@@ -39,6 +40,7 @@ struct ResourceProbe {
     bool failNextAllocation = false;
     bool allocationFailed = false;
     bool faultInjected = false;
+    int openCalls = 0;
     int connections = 0;
     int closed = 0;
     int statements = 0;
@@ -61,6 +63,13 @@ struct ResourceProbe {
     bool configurationFaultInjected = false;
     int noCheckpointFault = 0; // setter error/value, getter error/value
     int noCheckpointCalls = 0;
+    int defensiveFaultOption = 0;
+    int defensiveFault = 0; // 1=setter error, 2=setter mismatch, 3=getter error, 4=getter mismatch
+    bool extensionDisableFailure = false;
+    bool attachLimitMismatch = false;
+    int recordLimitMismatch = -1;
+    int authorizerFault = 0; // 1=config install failure, 2=final install failure, 3=ineffective final policy
+    int authorizerCalls = 0;
     bool timeoutFailure = false;
     bool observePolicy = false;
     int protectedCloses = 0;
@@ -70,6 +79,8 @@ struct ResourceProbe {
     int faultConnection = 0;
     const char* failStepQuery = nullptr;
     int failStepResult = SQLITE_ROW;
+    std::string substitute, displaced;
+    bool substituted = false;
 };
 
 thread_local ResourceProbe* activeProbe = nullptr;
@@ -83,6 +94,22 @@ bool policyMatches(sqlite3* database) noexcept
     if (__real_sqlite3_db_config(database, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, -1, &enabled) != SQLITE_OK
         || enabled != 1)
         return false;
+    const int flags[][2] = {
+        {SQLITE_DBCONFIG_DEFENSIVE, 1}, {SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0},
+        {SQLITE_DBCONFIG_ENABLE_TRIGGER, 0}, {SQLITE_DBCONFIG_ENABLE_VIEW, 0},
+        {SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0}
+    };
+    for (const auto& flag : flags) {
+        enabled = -1;
+        if (__real_sqlite3_db_config(database, flag[0], -1, &enabled) != SQLITE_OK
+            || enabled != flag[1]) return false;
+    }
+    if (sqlite3_limit(database, SQLITE_LIMIT_ATTACHED, -1) != 0) return false;
+    constexpr int limits[][2] = {{SQLITE_LIMIT_LENGTH, 16384}, {SQLITE_LIMIT_SQL_LENGTH, 8192},
+        {SQLITE_LIMIT_COLUMN, 32}, {SQLITE_LIMIT_EXPR_DEPTH, 64}, {SQLITE_LIMIT_VARIABLE_NUMBER, 32},
+        {SQLITE_LIMIT_COMPOUND_SELECT, 8}, {SQLITE_LIMIT_FUNCTION_ARG, 16}};
+    for (const auto& limit : limits)
+        if (sqlite3_limit(database, limit[0], -1) != limit[1]) return false;
     for (int index = 0; index < 5; ++index) {
         sqlite3_stmt* statement = nullptr;
         bool valid = __real_sqlite3_prepare_v2(database, queries[index], -1, &statement, nullptr) == SQLITE_OK;
@@ -102,9 +129,16 @@ bool policyMatches(sqlite3* database) noexcept
     return true;
 }
 
+bool isConfigurationSql(const char* sql) noexcept
+{
+    return std::strstr(sql, "PRAGMA") != nullptr
+        || std::strcmp(sql, "SELECT type,name,tbl_name,sql,rootpage FROM main.sqlite_schema ORDER BY type,name;") == 0
+        || std::strcmp(sql, "CREATE TEMP TABLE passwall_policy_probe(x);") == 0;
+}
+
 void observeBusiness(sqlite3* database, const char* sql) noexcept
 {
-    if (activeProbe != nullptr && std::strstr(sql, "PRAGMA") == nullptr) {
+    if (activeProbe != nullptr && !isConfigurationSql(sql)) {
         ++activeProbe->businessCalls;
         if (activeProbe->observePolicy)
             activeProbe->businessWithoutPolicy |= !policyMatches(database);
@@ -144,15 +178,30 @@ void failDiagnosticAllocation() noexcept
         activeProbe->failNextAllocation = true;
 }
 
-void expectReleased(const ResourceProbe& probe)
+void expectBalancedResources(const ResourceProbe& probe)
 {
-    EXPECT_GT(probe.connections, 0);
     EXPECT_EQ(probe.closed, probe.connections);
     EXPECT_EQ(probe.finalized, probe.statements);
     EXPECT_EQ(probe.freed, probe.messages);
     EXPECT_FALSE(probe.closeWithLiveStatement);
     EXPECT_FALSE(probe.unlinkWithLiveConnection);
     EXPECT_EQ(probe.allocationsWhileUnwinding, 0);
+}
+
+void expectReleased(const ResourceProbe& probe)
+{
+    EXPECT_GT(probe.connections, 0);
+    expectBalancedResources(probe);
+}
+
+void expectNoSqliteAccess(const ResourceProbe& probe)
+{
+    EXPECT_EQ(probe.openCalls, 0);
+    EXPECT_EQ(probe.connections, 0);
+    EXPECT_EQ(probe.statements, 0);
+    EXPECT_EQ(probe.messages, 0);
+    EXPECT_EQ(probe.businessCalls, 0);
+    expectBalancedResources(probe);
 }
 
 void expectSameMetadata(const VaultKeyMetadata& actual, const VaultKeyMetadata& expected)
@@ -230,6 +279,12 @@ extern "C" void* wrappedNew(std::size_t size)
 extern "C" int __real_sqlite3_open_v2(const char*, sqlite3**, int, const char*);
 extern "C" int __wrap_sqlite3_open_v2(const char* path, sqlite3** database, int flags, const char* vfs)
 {
+    if (activeProbe != nullptr) ++activeProbe->openCalls;
+    if (activeProbe && !activeProbe->substitute.empty() && !activeProbe->substituted) {
+        activeProbe->substituted = true;
+        EXPECT_EQ(::rename(path, activeProbe->displaced.c_str()), 0);
+        EXPECT_EQ(::rename(activeProbe->substitute.c_str(), path), 0);
+    }
     // Fail behind the business-access preflight, using a real SQLite failure
     // handle. Appending a child to an existing regular test file is ENOTDIR.
     const auto invalid = activeProbe && activeProbe->failOpen
@@ -258,15 +313,23 @@ extern "C" int __wrap_sqlite3_close_v2(sqlite3* database)
 
 extern "C" int __wrap_sqlite3_db_config(sqlite3* database, int option, ...)
 {
-    // Only NO_CKPT_ON_CLOSE is called by the sources linked into this target.
-    if (option != SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)
-        return SQLITE_MISUSE;
+    // All supported options use the same (int, int*) varargs signature.
+    switch (option) {
+    case SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE:
+    case SQLITE_DBCONFIG_DEFENSIVE:
+    case SQLITE_DBCONFIG_TRUSTED_SCHEMA:
+    case SQLITE_DBCONFIG_ENABLE_TRIGGER:
+    case SQLITE_DBCONFIG_ENABLE_VIEW:
+    case SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION:
+        break;
+    default: return SQLITE_MISUSE;
+    }
     va_list arguments;
     va_start(arguments, option);
     const int value = va_arg(arguments, int);
     auto* applied = va_arg(arguments, int*);
     va_end(arguments);
-    if (activeProbe != nullptr) {
+    if (activeProbe != nullptr && option == SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE) {
         ++activeProbe->noCheckpointCalls;
         const int fault = activeProbe->noCheckpointFault;
         if ((value == 1 && fault == 1) || (value == -1 && fault == 3)) {
@@ -280,7 +343,65 @@ extern "C" int __wrap_sqlite3_db_config(sqlite3* database, int option, ...)
         }
         return result;
     }
+    if (activeProbe != nullptr && option == activeProbe->defensiveFaultOption) {
+        const int fault = activeProbe->defensiveFault;
+        if ((value != -1 && fault == 1) || (value == -1 && fault == 3)) {
+            activeProbe->configurationFaultInjected = true;
+            return SQLITE_ERROR;
+        }
+        const int result = __real_sqlite3_db_config(database, option, value, applied);
+        if ((value != -1 && fault == 2) || (value == -1 && fault == 4)) {
+            activeProbe->configurationFaultInjected = true;
+            *applied = *applied == 0 ? 1 : 0;
+        }
+        return result;
+    }
     return __real_sqlite3_db_config(database, option, value, applied);
+}
+
+extern "C" int __real_sqlite3_enable_load_extension(sqlite3*, int);
+extern "C" int __wrap_sqlite3_enable_load_extension(sqlite3* database, int enable)
+{
+    if (activeProbe != nullptr && activeProbe->extensionDisableFailure && enable == 0) {
+        activeProbe->configurationFaultInjected = true;
+        return SQLITE_ERROR;
+    }
+    return __real_sqlite3_enable_load_extension(database, enable);
+}
+
+extern "C" int __real_sqlite3_limit(sqlite3*, int, int);
+extern "C" int __wrap_sqlite3_limit(sqlite3* database, int id, int limit)
+{
+    const int result = __real_sqlite3_limit(database, id, limit);
+    if (activeProbe != nullptr && activeProbe->attachLimitMismatch
+        && id == SQLITE_LIMIT_ATTACHED && limit == -1) {
+        activeProbe->configurationFaultInjected = true;
+        return 1;
+    }
+    if (activeProbe != nullptr && activeProbe->recordLimitMismatch == id && limit == -1) {
+        activeProbe->configurationFaultInjected = true;
+        return result + 1;
+    }
+    return result;
+}
+
+using TestAuthorizer = int (*)(void*, int, const char*, const char*, const char*, const char*);
+extern "C" int __real_sqlite3_set_authorizer(sqlite3*, TestAuthorizer, void*);
+extern "C" int __wrap_sqlite3_set_authorizer(sqlite3* database, TestAuthorizer callback, void* context)
+{
+    if (activeProbe != nullptr) {
+        const int call = ++activeProbe->authorizerCalls;
+        if ((call == 1 && activeProbe->authorizerFault == 1)
+            || (call == 2 && activeProbe->authorizerFault == 2)) {
+            activeProbe->configurationFaultInjected = true;
+            return SQLITE_ERROR;
+        }
+        if (call == 2 && activeProbe->authorizerFault == 3) {
+            activeProbe->configurationFaultInjected = true;
+            return __real_sqlite3_set_authorizer(database, nullptr, nullptr);
+        }
+    }
+    return __real_sqlite3_set_authorizer(database, callback, context);
 }
 
 extern "C" int __real_sqlite3_busy_timeout(sqlite3*, int);
@@ -297,7 +418,7 @@ extern "C" int __real_sqlite3_prepare_v2(sqlite3*, const char*, int, sqlite3_stm
 extern "C" int __wrap_sqlite3_prepare_v2(sqlite3* database, const char* sql, int size,
                                           sqlite3_stmt** statement, const char** tail)
 {
-    const bool configuration = std::strstr(sql, "PRAGMA") != nullptr;
+    const bool configuration = isConfigurationSql(sql);
     if (activeProbe != nullptr && std::strstr(sql, "journal_mode=") != nullptr)
         activeProbe->journalChangeRequested = true;
     observeBusiness(database, sql);
@@ -685,7 +806,7 @@ TEST_F(VaultStorageResourcesTest, PublishedVaultSurvivesDirectorySyncFailureAndE
     EXPECT_EQ(files().size(), 2); // final files only, no temporary alias
 }
 
-TEST_F(VaultStorageResourcesTest, PublishedVaultSurvivesTemporaryUnlinkWarning)
+TEST_F(VaultStorageResourcesTest, PublishedVaultSurvivesTemporaryUnlinkFailureWithoutAdmission)
 {
     ResourceProbe probe;
     probe.fault = Fault::TemporaryUnlink;
@@ -695,19 +816,61 @@ TEST_F(VaultStorageResourcesTest, PublishedVaultSurvivesTemporaryUnlinkWarning)
         ProbeScope scope(probe);
         result = createVault(key);
     }
-    EXPECT_TRUE(result);
+    EXPECT_FALSE(result);
     EXPECT_TRUE(probe.faultInjected);
     EXPECT_FALSE(error.empty());
     expectReleased(probe);
-    EXPECT_FALSE(key.empty());
+    EXPECT_TRUE(key.empty());
+
+    // Both names must be preserved; no key is released for an ambiguous file.
+    const auto names = files();
+    ASSERT_EQ(names.size(), 2);
+    ASSERT_TRUE(names.contains("fictional-vault.db"));
+    const auto temporaryName = names.at(names.at(0) == "fictional-vault.db" ? 1 : 0);
+    ASSERT_TRUE(temporaryName.startsWith(".fictional-vault.db.tmp-"));
+    const auto temporaryPath = QDir(directory.path()).filePath(temporaryName).toStdString();
+    EXPECT_NE(error.find(temporaryPath), std::string::npos);
+    struct stat published {}, temporary {};
+    ASSERT_EQ(::lstat(path.c_str(), &published), 0);
+    ASSERT_EQ(::lstat(temporaryPath.c_str(), &temporary), 0);
+    EXPECT_EQ(published.st_dev, temporary.st_dev);
+    EXPECT_EQ(published.st_ino, temporary.st_ino);
+    EXPECT_EQ(published.st_nlink, 2u);
+    QFile finalFile(QString::fromStdString(path));
+    ASSERT_TRUE(finalFile.open(QIODevice::ReadOnly));
+    const auto originalBytes = finalFile.readAll();
+    finalFile.close();
+    ASSERT_FALSE(originalBytes.isEmpty());
+
     VaultKeyMetadata output;
-    EXPECT_TRUE(VaultStorage::readMetadata(path, output, error));
-    EXPECT_EQ(files().size(), 2); // existing contract: success plus temporary-name warning
+    for (const auto& name : {path, temporaryPath}) {
+        EXPECT_FALSE(VaultStorage::readMetadata(name, output, error));
+        EXPECT_FALSE(VaultStorage::writeMetadata(name, metadata, error));
+        EXPECT_FALSE(VaultLifecycleService::unlockVault(
+            name, "Fictional-storage-test-password", key, error));
+        EXPECT_TRUE(key.empty());
+    }
+    EXPECT_EQ(files(), names);
+    ASSERT_TRUE(finalFile.open(QIODevice::ReadOnly));
+    EXPECT_EQ(finalFile.readAll(), originalBytes);
+    finalFile.close();
+
+    // Simulate explicit cleanup of the verified temporary name, not automatic
+    // removal by PassWall. The original published vault must remain usable.
+    ASSERT_EQ(::unlink(temporaryPath.c_str()), 0);
+    ASSERT_TRUE(VaultStorage::readMetadata(path, output, error)) << error;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(
+        path, "Fictional-storage-test-password", key, error)) << error;
+    EXPECT_FALSE(key.empty());
+    EXPECT_EQ(files().size(), 1);
+    ASSERT_TRUE(finalFile.open(QIODevice::ReadOnly));
+    EXPECT_EQ(finalFile.readAll(), originalBytes);
 }
 
 namespace {
 using passwall::services::CredentialService;
 using passwall::storage::configureSqliteConnection;
+using passwall::storage::SqliteConnectionProfile;
 using TestDatabase = std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)>;
 
 std::string fileBytes(const std::string& path)
@@ -734,6 +897,7 @@ TEST_F(VaultStorageResourcesTest, V1PolicyIsEffectiveBeforeEveryProductionBusine
 {
     ResourceProbe probe;
     probe.observePolicy = true;
+    passwall::services::VaultFileIdentity identity;
     passwall::core::SecureBuffer key(0), reopened(0);
     auto entry = configurationTestCredential();
     passwall::models::Credential loaded;
@@ -743,16 +907,17 @@ TEST_F(VaultStorageResourcesTest, V1PolicyIsEffectiveBeforeEveryProductionBusine
         ProbeScope scope(probe);
         ASSERT_TRUE(createVault(key)) << error;
         ASSERT_TRUE(VaultLifecycleService::unlockVault(
-            path, "Fictional-storage-test-password", reopened, error)) << error;
-        ASSERT_TRUE(CredentialService::add(path, key, entry, error)) << error;
+            path, "Fictional-storage-test-password", reopened, error, &identity)) << error;
+        ASSERT_FALSE(identity.path.isEmpty());
+        ASSERT_TRUE(CredentialService::add(path, key, entry, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
         ASSERT_TRUE(CredentialService::get(path, key, entry.id, loaded, error)) << error;
         ASSERT_TRUE(CredentialService::list(path, key, entries, error)) << error;
         ASSERT_TRUE(CredentialService::listSummaries(path, key, summaries, error)) << error;
         entry.title = "Fictional modified entry";
-        ASSERT_TRUE(CredentialService::update(path, key, entry, error)) << error;
-        ASSERT_TRUE(CredentialService::remove(path, key, entry.id, error)) << error;
+        ASSERT_TRUE(CredentialService::update(path, key, entry, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
+        ASSERT_TRUE(CredentialService::remove(path, key, entry.id, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
     }
-    EXPECT_EQ(probe.connections, 15); // schema, metadata, unlock, then six two-connection operations
+    EXPECT_EQ(probe.connections, 17); // schema, metadata, unlock + verification + identity, six two-connection operations
     EXPECT_EQ(probe.protectedCloses, probe.connections);
     EXPECT_GT(probe.businessCalls, 0);
     EXPECT_FALSE(probe.businessWithoutPolicy);
@@ -770,7 +935,7 @@ TEST_F(VaultStorageResourcesTest, V1PolicyIsReappliedRatherThanInheritedOnReopen
                                    "PRAGMA temp_store=FILE; PRAGMA busy_timeout=1;",
                               nullptr, nullptr, nullptr), SQLITE_OK);
         EXPECT_FALSE(policyMatches(raw));
-        ASSERT_TRUE(configureSqliteConnection(raw, error)) << error;
+        ASSERT_TRUE(configureSqliteConnection(raw, error, SqliteConnectionProfile::ReadWrite)) << error;
         EXPECT_TRUE(policyMatches(raw));
     }
 }
@@ -985,9 +1150,14 @@ TEST_F(VaultStorageResourcesTest, V1CredentialConnectionConfigurationFailureStop
 {
     ASSERT_TRUE(VaultStorage::createSchema(path, error));
     ASSERT_TRUE(VaultStorage::writeMetadata(path, metadata, error));
+    // Capture the fixture's identity before injecting failures or switching to WAL.
+    passwall::services::VaultFileIdentity identity;
+    QString identityError;
+    ASSERT_TRUE(passwall::services::VaultPreferencesStore::inspectVault(
+        QString::fromStdString(path), identity, identityError)) << identityError.toStdString();
     passwall::core::SecureBuffer key(passwall::core::KeySize);
     auto entry = configurationTestCredential();
-    ASSERT_TRUE(CredentialService::add(path, key, entry, error));
+    ASSERT_TRUE(CredentialService::add(path, key, entry, error, passwall::services::BackupTriggerMode::Generational, &identity));
     const auto before = fileBytes(path);
     for (int operation = 0; operation < 6; ++operation) {
         ResourceProbe probe;
@@ -1002,9 +1172,9 @@ TEST_F(VaultStorageResourcesTest, V1CredentialConnectionConfigurationFailureStop
         {
             ProbeScope scope(probe);
             switch (operation) {
-            case 0: result = CredentialService::add(path, key, added, error); break;
-            case 1: result = CredentialService::update(path, key, entry, error); break;
-            case 2: result = CredentialService::remove(path, key, entry.id, error); break;
+            case 0: result = CredentialService::add(path, key, added, error, passwall::services::BackupTriggerMode::Generational, &identity); break;
+            case 1: result = CredentialService::update(path, key, entry, error, passwall::services::BackupTriggerMode::Generational, &identity); break;
+            case 2: result = CredentialService::remove(path, key, entry.id, error, passwall::services::BackupTriggerMode::Generational, &identity); break;
             case 3: result = CredentialService::get(path, key, entry.id, loaded, error); break;
             case 4: result = CredentialService::list(path, key, entries, error); break;
             case 5: result = CredentialService::listSummaries(path, key, summaries, error); break;
@@ -1024,8 +1194,8 @@ TEST_F(VaultStorageResourcesTest, V1CredentialConnectionConfigurationFailureStop
         EXPECT_TRUE(CredentialService::get(path, key, entry.id, loaded, error));
     }
     entry.title = "Valid update after configuration refusal";
-    EXPECT_TRUE(CredentialService::update(path, key, entry, error));
-    EXPECT_TRUE(CredentialService::remove(path, key, entry.id, error));
+    EXPECT_TRUE(CredentialService::update(path, key, entry, error, passwall::services::BackupTriggerMode::Generational, &identity));
+    EXPECT_TRUE(CredentialService::remove(path, key, entry.id, error, passwall::services::BackupTriggerMode::Generational, &identity));
 }
 
 TEST_F(VaultStorageResourcesTest, V1NewFileRequiresVerifiedDeleteInitializationAndCleansFailures)
@@ -1054,17 +1224,22 @@ TEST_F(VaultStorageResourcesTest, V1RefusesToConfigureInsideTransaction)
     ASSERT_EQ(sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
     TestDatabase database(raw, sqlite3_close_v2);
     ASSERT_EQ(sqlite3_exec(raw, "BEGIN;", nullptr, nullptr, nullptr), SQLITE_OK);
-    EXPECT_FALSE(configureSqliteConnection(raw, error));
+    EXPECT_FALSE(configureSqliteConnection(raw, error, SqliteConnectionProfile::ReadWrite));
     EXPECT_NE(error.find("transaction"), std::string::npos);
     EXPECT_EQ(sqlite3_get_autocommit(raw), 0);
     EXPECT_EQ(sqlite3_exec(raw, "ROLLBACK;", nullptr, nullptr, nullptr), SQLITE_OK);
-    EXPECT_TRUE(configureSqliteConnection(raw, error));
+    EXPECT_TRUE(configureSqliteConnection(raw, error, SqliteConnectionProfile::ReadWrite));
 }
 
 TEST_F(VaultStorageResourcesTest, V1WalRefusalPreservesDatabaseAndUncheckpointedWalForEveryService)
 {
     ASSERT_TRUE(VaultStorage::createSchema(path, error));
     ASSERT_TRUE(VaultStorage::writeMetadata(path, metadata, error));
+    // Capture the fixture's identity before injecting failures or switching to WAL.
+    passwall::services::VaultFileIdentity identity;
+    QString identityError;
+    ASSERT_TRUE(passwall::services::VaultPreferencesStore::inspectVault(
+        QString::fromStdString(path), identity, identityError)) << identityError.toStdString();
     sqlite3* raw = nullptr;
     ASSERT_EQ(sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
     {
@@ -1078,16 +1253,19 @@ TEST_F(VaultStorageResourcesTest, V1WalRefusalPreservesDatabaseAndUncheckpointed
     const auto beforeWal = fileBytes(path + "-wal");
     ASSERT_FALSE(beforeMain.empty());
     ASSERT_GT(beforeWal.size(), 32U);
-    // If protection itself fails, no journal inspection may initialize the WAL
-    // pager. Exercise this with no other open connection, not just in DELETE.
+    // Still exercise the configuration primitive's NO_CKPT_ON_CLOSE failure
+    // with an actual WAL file, independently of R03-2's physical preflight
+    // which now prevents ordinary business paths from opening it at all.
     for (int fault = 1; fault <= 4; ++fault) {
         ResourceProbe failure;
         failure.noCheckpointFault = fault;
-        VaultKeyMetadata rejected;
         bool result;
         {
             ProbeScope scope(failure);
-            result = VaultStorage::readMetadata(path, rejected, error);
+            sqlite3* rejected = nullptr;
+            ASSERT_EQ(sqlite3_open_v2(path.c_str(), &rejected, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+            TestDatabase connection(rejected, sqlite3_close_v2);
+            result = configureSqliteConnection(rejected, error, SqliteConnectionProfile::ReadOnly);
         }
         EXPECT_FALSE(result);
         EXPECT_NE(error.find("NO_CKPT_ON_CLOSE"), std::string::npos);
@@ -1109,23 +1287,22 @@ TEST_F(VaultStorageResourcesTest, V1WalRefusalPreservesDatabaseAndUncheckpointed
         EXPECT_FALSE(VaultStorage::readMetadata(path, output, error));
         EXPECT_FALSE(VaultStorage::writeMetadata(path, metadata, error));
         EXPECT_FALSE(VaultLifecycleService::unlockVault(path, "Fictional-password", unlocked, error));
-        EXPECT_FALSE(CredentialService::add(path, key, entry, error));
+        EXPECT_FALSE(CredentialService::add(path, key, entry, error, passwall::services::BackupTriggerMode::Generational, &identity));
         EXPECT_FALSE(CredentialService::get(path, key, entry.id, loaded, error));
         EXPECT_FALSE(CredentialService::list(path, key, entries, error));
         EXPECT_FALSE(CredentialService::listSummaries(path, key, summaries, error));
-        EXPECT_FALSE(CredentialService::update(path, key, entry, error));
-        EXPECT_FALSE(CredentialService::remove(path, key, entry.id, error));
+        EXPECT_FALSE(CredentialService::update(path, key, entry, error, passwall::services::BackupTriggerMode::Generational, &identity));
+        EXPECT_FALSE(CredentialService::remove(path, key, entry.id, error, passwall::services::BackupTriggerMode::Generational, &identity));
     }
     EXPECT_NE(error.find("journal_mode"), std::string::npos);
-    EXPECT_EQ(probe.connections, 9);
-    EXPECT_EQ(probe.businessCalls, 0);
+    expectNoSqliteAccess(probe); // WAL/SHM refused before any SQLite open.
     EXPECT_FALSE(probe.journalChangeRequested);
-    expectReleased(probe);
     EXPECT_TRUE(unlocked.empty());
     EXPECT_TRUE(fileBytes(path) == beforeMain);
     EXPECT_TRUE(fileBytes(path + "-wal") == beforeWal);
     EXPECT_TRUE(QFile::exists(QString::fromStdString(path + "-shm")));
-    // Deliberately no equality assertion on SHM: SQLite may rebuild its index.
+    // The configuration primitive is tested independently above; business
+    // access must never open the WAL file or rebuild the index.
     ASSERT_EQ(sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
     TestDatabase verification(raw, sqlite3_close_v2);
     ASSERT_EQ(sqlite3_db_config(raw, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr), SQLITE_OK);
@@ -1134,4 +1311,316 @@ TEST_F(VaultStorageResourcesTest, V1WalRefusalPreservesDatabaseAndUncheckpointed
     ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
     EXPECT_STREQ(reinterpret_cast<const char*>(sqlite3_column_text(statement, 0)), "wal");
     EXPECT_EQ(sqlite3_finalize(statement), SQLITE_OK);
+}
+
+namespace {
+// No stepping of potentially forbidden SQL. A rejected function has a
+// different documented diagnostic from SQLITE_AUTH in SQLite 3.46.1.
+void expectR03Denied(sqlite3* database, const char* sql, bool function = false)
+{
+    SCOPED_TRACE(sql);
+    sqlite3_stmt* statement = nullptr;
+    const int code = sqlite3_prepare_v2(database, sql, -1, &statement, nullptr);
+    const std::string diagnostic = sqlite3_errmsg(database);
+    EXPECT_EQ(statement, nullptr);
+    if (statement != nullptr) sqlite3_finalize(statement);
+    if (function)
+        EXPECT_TRUE(code == SQLITE_AUTH || (code == SQLITE_ERROR
+            && diagnostic.find("not authorized to use function: ") == 0)) << diagnostic;
+    else
+        EXPECT_EQ(code, SQLITE_AUTH) << diagnostic;
+}
+
+void expectR03Policy(sqlite3* database)
+{
+    EXPECT_TRUE(policyMatches(database));
+    EXPECT_EQ(sqlite3_limit(database, SQLITE_LIMIT_ATTACHED, -1), 0);
+    for (const char* sql : {"ATTACH ':memory:' AS other;", "CREATE TEMP TABLE nope(x);",
+             "CREATE TEMP VIEW nope AS SELECT 1;", "CREATE VIEW nope AS SELECT 1;",
+             "CREATE TABLE nope(x);", "PRAGMA writable_schema=ON;", "PRAGMA main.journal_mode=WAL;",
+             "PRAGMA main.synchronous=OFF;", "PRAGMA main.secure_delete=OFF;",
+             "PRAGMA main.max_page_count=1;"})
+        expectR03Denied(database, sql);
+    expectR03Denied(database, "SELECT load_extension('never_loaded');", true);
+    expectR03Denied(database, "SELECT randomblob(16);", true);
+    char* message = nullptr;
+    EXPECT_EQ(sqlite3_load_extension(database, "/passwall-test-nonexistent-library", nullptr, &message), SQLITE_ERROR);
+    ASSERT_NE(message, nullptr);
+    EXPECT_STREQ(message, "not authorized");
+    sqlite3_free(message);
+}
+} // namespace
+
+TEST_F(VaultStorageResourcesTest, R034RejectsOversizedSqlValuesAndParameters)
+{
+    ASSERT_TRUE(VaultStorage::createSchema(path, error));
+    ASSERT_TRUE(VaultStorage::writeMetadata(path, metadata, error));
+    const auto before = fileBytes(path);
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    TestDatabase database(raw, sqlite3_close_v2);
+    ASSERT_TRUE(configureSqliteConnection(raw, error, SqliteConnectionProfile::ReadWrite)) << error;
+    sqlite3_stmt* statement = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(raw, "SELECT ?1;", -1, &statement, nullptr), SQLITE_OK);
+    const std::string oversized(16385, 'x');
+    EXPECT_EQ(sqlite3_bind_blob(statement, 1, oversized.data(), oversized.size(), SQLITE_TRANSIENT), SQLITE_TOOBIG);
+    EXPECT_EQ(sqlite3_finalize(statement), SQLITE_OK);
+    statement = nullptr;
+    EXPECT_NE(sqlite3_prepare_v2(raw, "SELECT ?33;", -1, &statement, nullptr), SQLITE_OK);
+    if (statement) sqlite3_finalize(statement);
+    statement = nullptr;
+    // SQL length includes the statement being compiled, not trailing SQL.
+    const std::string longStatement = "SELECT " + std::string(8192, ' ') + "1;";
+    EXPECT_EQ(sqlite3_prepare_v2(raw, longStatement.c_str(), -1, &statement, nullptr), SQLITE_TOOBIG);
+    if (statement) sqlite3_finalize(statement);
+    EXPECT_EQ(fileBytes(path), before);
+}
+
+TEST_F(VaultStorageResourcesTest, R03EveryProfileRestrictsSqlAndPreservesCanonicalSchema)
+{
+    ASSERT_TRUE(VaultStorage::createSchema(path, error)) << error;
+    ASSERT_TRUE(VaultStorage::writeMetadata(path, metadata, error)) << error;
+    const auto before = fileBytes(path);
+    for (const bool physicalReadOnly : {false, true}) {
+        sqlite3* raw = nullptr;
+        ASSERT_EQ(sqlite3_open_v2(path.c_str(), &raw,
+            physicalReadOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        TestDatabase database(raw, sqlite3_close_v2);
+        ASSERT_TRUE(configureSqliteConnection(raw, error, SqliteConnectionProfile::ReadOnly)) << error;
+        expectR03Policy(raw);
+        expectR03Denied(raw, "INSERT INTO entries VALUES (NULL,1,NULL,NULL);");
+        expectR03Denied(raw, "UPDATE entries SET entry_version=2;");
+        expectR03Denied(raw, "DELETE FROM entries;");
+        expectR03Denied(raw, "CREATE TEMP TRIGGER nope AFTER INSERT ON entries BEGIN SELECT 1; END;");
+        expectR03Denied(raw, "CREATE TRIGGER nope AFTER INSERT ON entries BEGIN SELECT 1; END;");
+        expectR03Denied(raw, "CREATE INDEX nope ON entries(entry_version);");
+        EXPECT_EQ(sqlite3_exec(raw, "SELECT entry_id FROM entries; PRAGMA main.integrity_check;",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+    {
+        sqlite3* raw = nullptr;
+        ASSERT_EQ(sqlite3_open_v2(path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        TestDatabase database(raw, sqlite3_close_v2);
+        ASSERT_TRUE(configureSqliteConnection(raw, error, SqliteConnectionProfile::ReadWrite)) << error;
+        expectR03Policy(raw);
+        expectR03Denied(raw, "DROP TABLE entries;");
+        expectR03Denied(raw, "UPDATE vault_metadata SET format_version=2;");
+        expectR03Denied(raw, "DELETE FROM vault_metadata;");
+        expectR03Denied(raw, "CREATE VIRTUAL TABLE nope USING fts5(value);");
+        EXPECT_EQ(sqlite3_exec(raw, "BEGIN IMMEDIATE; DELETE FROM entries; ROLLBACK;",
+            nullptr, nullptr, nullptr), SQLITE_OK);
+    }
+    EXPECT_EQ(fileBytes(path), before);
+    for (const auto profile : {SqliteConnectionProfile::Creation, SqliteConnectionProfile::SnapshotDestination}) {
+        const auto temporary = path + (profile == SqliteConnectionProfile::Creation ? ".create" : ".snapshot");
+        QFile empty(QString::fromStdString(temporary));
+        ASSERT_TRUE(empty.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        empty.close();
+        sqlite3* raw = nullptr;
+        ASSERT_EQ(sqlite3_open_v2(temporary.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        TestDatabase database(raw, sqlite3_close_v2);
+        ASSERT_TRUE(configureSqliteConnection(raw, error, profile)) << error;
+        expectR03Policy(raw);
+        if (profile == SqliteConnectionProfile::Creation) {
+            ASSERT_EQ(sqlite3_exec(raw, passwall::storage::VaultMetadataSchema, nullptr, nullptr, nullptr), SQLITE_OK);
+            ASSERT_EQ(sqlite3_exec(raw, passwall::storage::VaultEntriesSchema, nullptr, nullptr, nullptr), SQLITE_OK);
+            EXPECT_TRUE(passwall::storage::validateVaultSchema(raw, error)) << error;
+        } else {
+            expectR03Denied(raw, passwall::storage::VaultEntriesSchema);
+        }
+    }
+}
+
+TEST_F(VaultStorageResourcesTest, R03ConfigurationFailuresRefuseBeforeBusinessAndReleaseResources)
+{
+    ASSERT_TRUE(VaultStorage::createSchema(path, error));
+    ASSERT_TRUE(VaultStorage::writeMetadata(path, metadata, error));
+    const auto before = fileBytes(path);
+    const auto check = [&](ResourceProbe& probe, const char* parameter) {
+        VaultKeyMetadata output;
+        bool result;
+        {
+            ProbeScope scope(probe);
+            result = VaultStorage::readMetadata(path, output, error);
+        }
+        EXPECT_FALSE(result);
+        EXPECT_NE(error.find(parameter), std::string::npos) << error;
+        EXPECT_TRUE(probe.configurationFaultInjected);
+        EXPECT_EQ(probe.businessCalls, 0);
+        expectReleased(probe);
+        EXPECT_EQ(fileBytes(path), before);
+    };
+    struct Flag { int option; const char* name; };
+    for (const auto flag : {Flag{SQLITE_DBCONFIG_DEFENSIVE, "DEFENSIVE"},
+             Flag{SQLITE_DBCONFIG_TRUSTED_SCHEMA, "TRUSTED_SCHEMA"},
+             Flag{SQLITE_DBCONFIG_ENABLE_TRIGGER, "ENABLE_TRIGGER"},
+             Flag{SQLITE_DBCONFIG_ENABLE_VIEW, "ENABLE_VIEW"},
+             Flag{SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, "ENABLE_LOAD_EXTENSION"}}) {
+        for (int fault = 1; fault <= 4; ++fault) {
+            SCOPED_TRACE(flag.name);
+            SCOPED_TRACE(fault);
+            ResourceProbe probe;
+            probe.defensiveFaultOption = flag.option;
+            probe.defensiveFault = fault;
+            check(probe, flag.name);
+        }
+    }
+    {
+        ResourceProbe probe;
+        probe.extensionDisableFailure = true;
+        check(probe, "load_extension");
+    }
+    {
+        ResourceProbe probe;
+        probe.attachLimitMismatch = true;
+        check(probe, "SQLITE_LIMIT_ATTACHED");
+    }
+    for (const auto flag : {Flag{SQLITE_LIMIT_LENGTH, "SQLITE_LIMIT_LENGTH"},
+        Flag{SQLITE_LIMIT_SQL_LENGTH, "SQLITE_LIMIT_SQL_LENGTH"}, Flag{SQLITE_LIMIT_COLUMN, "SQLITE_LIMIT_COLUMN"},
+        Flag{SQLITE_LIMIT_EXPR_DEPTH, "SQLITE_LIMIT_EXPR_DEPTH"}, Flag{SQLITE_LIMIT_VARIABLE_NUMBER, "SQLITE_LIMIT_VARIABLE_NUMBER"},
+        Flag{SQLITE_LIMIT_COMPOUND_SELECT, "SQLITE_LIMIT_COMPOUND_SELECT"}, Flag{SQLITE_LIMIT_FUNCTION_ARG, "SQLITE_LIMIT_FUNCTION_ARG"}}) {
+        ResourceProbe probe;
+        probe.recordLimitMismatch = flag.option;
+        check(probe, flag.name);
+    }
+    for (int fault = 1; fault <= 3; ++fault) {
+        ResourceProbe probe;
+        probe.authorizerFault = fault;
+        check(probe, "authorizer");
+    }
+    VaultKeyMetadata output;
+    EXPECT_TRUE(VaultStorage::readMetadata(path, output, error)) << error;
+    expectSameMetadata(output, metadata);
+}
+
+TEST_F(VaultStorageResourcesTest, R03ModifiedSchemaIsRefusedEvenWithValidMetadataAndUnchangedObjectCount)
+{
+    passwall::core::SecureBuffer key(0);
+    ASSERT_TRUE(createVault(key)) << error;
+    int index = 0;
+    for (const char* mutation : {
+        "CREATE TABLE extra(value TEXT);",
+        "CREATE INDEX extra ON entries(entry_version);",
+        "CREATE VIEW extra AS SELECT * FROM entries;",
+        "CREATE TRIGGER extra AFTER DELETE ON entries BEGIN SELECT 1; END;",
+        // Same tables and automatic indexes; only the ciphertext CHECK changed.
+        "DROP TABLE entries; CREATE TABLE entries (entry_id BLOB PRIMARY KEY CHECK (length(entry_id) = 16),"
+            "entry_version INTEGER NOT NULL CHECK (entry_version > 0), nonce BLOB NOT NULL CHECK (length(nonce) = 24),"
+            "ciphertext BLOB NOT NULL CHECK (length(ciphertext) >= 1));",
+        "DROP TABLE entries; CREATE TABLE entries (entry_id BLOB, entry_version INTEGER, nonce BLOB, ciphertext BLOB);"}) {
+        SCOPED_TRACE(mutation);
+        const auto altered = path + ".altered-" + std::to_string(++index);
+        ASSERT_TRUE(QFile::copy(QString::fromStdString(path), QString::fromStdString(altered)));
+        sqlite3* raw = nullptr;
+        ASSERT_EQ(sqlite3_open_v2(altered.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+        {
+            TestDatabase database(raw, sqlite3_close_v2);
+            ASSERT_EQ(sqlite3_exec(raw, mutation, nullptr, nullptr, nullptr), SQLITE_OK) << sqlite3_errmsg(raw);
+        }
+        const auto before = fileBytes(altered);
+        VaultKeyMetadata output;
+        EXPECT_FALSE(VaultStorage::readMetadata(altered, output, error));
+        EXPECT_NE(error.find("schéma V1"), std::string::npos) << error;
+        passwall::core::SecureBuffer rejected(0);
+        EXPECT_FALSE(VaultLifecycleService::unlockVault(altered, "Fictional-storage-test-password", rejected, error));
+        EXPECT_TRUE(rejected.empty());
+        std::vector<passwall::models::CredentialSummary> summaries;
+        EXPECT_FALSE(CredentialService::listSummaries(altered, key, summaries, error));
+        EXPECT_TRUE(summaries.empty());
+        passwall::services::VaultFileIdentity identity;
+        QString identityError;
+        EXPECT_FALSE(passwall::services::VaultPreferencesStore::inspectVault(
+            QString::fromStdString(altered), identity, identityError));
+        EXPECT_EQ(fileBytes(altered), before);
+    }
+}
+
+
+TEST_F(VaultStorageResourcesTest, R032PrincipalPermissionsAndUnsafeCompanionsAreRefusedBeforeSQLite)
+{
+    ASSERT_TRUE(VaultStorage::createSchema(path, error)) << error;
+    ASSERT_TRUE(VaultStorage::writeMetadata(path, metadata, error)) << error;
+    const auto before = fileBytes(path);
+    const auto refused = [&] {
+        ResourceProbe probe;
+        VaultKeyMetadata output;
+        { ProbeScope scope(probe); EXPECT_FALSE(VaultStorage::readMetadata(path, output, error)); }
+        expectNoSqliteAccess(probe);
+        EXPECT_EQ(fileBytes(path), before);
+    };
+    for (mode_t mode : {0644, 0660, 0700, 0400}) {
+        SCOPED_TRACE(mode);
+        ASSERT_EQ(::chmod(path.c_str(), mode), 0);
+        refused();
+        struct stat info {};
+        ASSERT_EQ(::lstat(path.c_str(), &info), 0);
+        EXPECT_EQ(info.st_mode & 0777, mode);
+    }
+    ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+    for (const char* suffix : {"-wal", "-shm", "-journal"}) {
+        const auto companion = path + suffix;
+        QFile file(QString::fromStdString(companion));
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        ASSERT_EQ(file.write("fictitious-companion"), 20);
+        file.close();
+        ASSERT_EQ(::chmod(companion.c_str(), std::string(suffix) == "-journal" ? 0644 : 0600), 0);
+        refused();
+        EXPECT_EQ(fileBytes(companion), "fictitious-companion");
+        ASSERT_EQ(::unlink(companion.c_str()), 0);
+    }
+    const auto companion = path + "-journal";
+    ASSERT_EQ(::symlink(path.c_str(), companion.c_str()), 0);
+    refused();
+    struct stat info {};
+    ASSERT_EQ(::lstat(companion.c_str(), &info), 0);
+    EXPECT_TRUE(S_ISLNK(info.st_mode));
+    ASSERT_EQ(::unlink(companion.c_str()), 0);
+    ASSERT_EQ(::link(path.c_str(), companion.c_str()), 0);
+    refused();
+    ASSERT_EQ(::lstat(companion.c_str(), &info), 0);
+    EXPECT_EQ(info.st_nlink, 2u);
+    ASSERT_EQ(::unlink(companion.c_str()), 0);
+    VaultKeyMetadata output;
+    EXPECT_TRUE(VaultStorage::readMetadata(path, output, error)) << error;
+    expectSameMetadata(output, metadata);
+}
+
+TEST_F(VaultStorageResourcesTest, R032SubstitutionAtSqliteOpenNeverDeletesReplacement)
+{
+    const auto substitute = path + ".replacement";
+    ASSERT_TRUE(VaultStorage::createSchema(substitute, error)) << error;
+    ASSERT_TRUE(VaultStorage::writeMetadata(substitute, metadata, error)) << error;
+    const auto replacementBytes = fileBytes(substitute);
+    ResourceProbe probe;
+    probe.substitute = substitute;
+    probe.displaced = path + ".displaced";
+    { ProbeScope scope(probe); EXPECT_FALSE(VaultStorage::createSchema(path, error)); }
+    EXPECT_TRUE(probe.substituted);
+    EXPECT_EQ(probe.businessCalls, 0);
+    expectReleased(probe);
+    EXPECT_EQ(fileBytes(path), replacementBytes);
+    EXPECT_TRUE(QFile::exists(QString::fromStdString(probe.displaced)));
+    EXPECT_TRUE(fileBytes(probe.displaced).empty());
+}
+
+
+TEST_F(VaultStorageResourcesTest, R032ManagedReadAcceptsPrivateReadOnlyFileButNotPublicFile)
+{
+    ASSERT_TRUE(VaultStorage::createSchema(path, error)) << error;
+    ASSERT_TRUE(VaultStorage::writeMetadata(path, metadata, error)) << error;
+    const QString managed = directory.filePath(QString(32, QChar('a')) + '/' + QString(64, QChar('b')));
+    ASSERT_TRUE(QDir().mkpath(managed));
+    const std::string copy = (managed + "/copy.pwdb").toStdString();
+    ASSERT_TRUE(QFile::copy(QString::fromStdString(path), QString::fromStdString(copy)));
+    const auto before = fileBytes(copy);
+    ASSERT_EQ(::chmod(copy.c_str(), 0400), 0);
+    VaultKeyMetadata output;
+    EXPECT_TRUE(VaultStorage::readMetadata(copy, output, error)) << error;
+    expectSameMetadata(output, metadata);
+    EXPECT_FALSE(VaultStorage::writeMetadata(copy, metadata, error));
+    ASSERT_EQ(::chmod(copy.c_str(), 0644), 0);
+    ResourceProbe probe;
+    { ProbeScope scope(probe); EXPECT_FALSE(VaultStorage::readMetadata(copy, output, error)); }
+    EXPECT_EQ(probe.connections, 0);
+    EXPECT_EQ(fileBytes(copy), before);
 }

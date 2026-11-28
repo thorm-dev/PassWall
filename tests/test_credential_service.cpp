@@ -1,11 +1,19 @@
+#include "secure_model_test_helpers.hpp"
 #include "models/credential.hpp"
 #include "services/credential_service.hpp"
+#include "services/managed_backup_zone.hpp"
+#include "services/vault_lifecycle_service.hpp"
 #include "services/vault_key_service.hpp"
+#include "services/vault_preferences_store.hpp"
 #include "storage/vault_storage.hpp"
 
 #include <gtest/gtest.h>
 #include <sodium.h>
 #include <sqlite3.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <cerrno>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -16,9 +24,33 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <type_traits>
 
 #include <QString>
 #include <QMetaObject>
+#include <QDir>
+#include <QFile>
+#include <QTemporaryDir>
+
+#ifdef __linux__
+namespace {
+// Fault injection only in the test executable. The actual kernel refusal and
+// cleanup are exercised separately in SecureBufferTest.
+thread_local int denyNoaccessCountdown = 0;
+struct ScopedNoaccessRefusal {
+    explicit ScopedNoaccessRefusal(int call) { denyNoaccessCountdown = call; }
+    ~ScopedNoaccessRefusal() { denyNoaccessCountdown = 0; }
+};
+}
+extern "C" int __real_sodium_mprotect_noaccess(void*);
+extern "C" int __wrap_sodium_mprotect_noaccess(void* memory) {
+    if (denyNoaccessCountdown > 0 && --denyNoaccessCountdown == 0) {
+        errno = EPERM;
+        return -1;
+    }
+    return __real_sodium_mprotect_noaccess(memory);
+}
+#endif
 
 namespace {
 
@@ -57,6 +89,7 @@ static_assert(!HasNotesMember<passwall::models::CredentialSummary>);
 class CredentialServiceTest : public ::testing::Test {
 protected:
     fs::path databasePath;
+    passwall::services::VaultFileIdentity identity;
     passwall::services::VaultKeyMetadata metadata;
     std::unique_ptr<passwall::core::SecureBuffer> dataKey;
 
@@ -95,6 +128,10 @@ protected:
             passwall::storage::VaultStorage::writeMetadata(
                 databasePath.string(), metadata, error))
             << error;
+        QString identityError;
+        ASSERT_TRUE(passwall::services::VaultPreferencesStore::inspectVault(
+            QString::fromStdString(databasePath.string()), identity, identityError))
+            << identityError.toStdString();
     }
 
     void TearDown() override {
@@ -135,7 +172,7 @@ bool sameCredential(const passwall::models::Credential& first,
 }
 
 struct InvalidRequiredField {
-    std::string passwall::models::Credential::* member;
+    passwall::models::Credential::Field passwall::models::Credential::* member;
     std::string value;
 };
 
@@ -171,7 +208,7 @@ TEST(CredentialValidationTest, RejectsEveryUnicodeWhitespaceWithoutMutatingField
                                   &passwall::models::Credential::username}) {
             auto credential = validationCredential();
             credential.*member = space;
-            const auto before = credential;
+            const auto before = passwall::test::clone(credential);
             std::string error;
             EXPECT_FALSE(passwall::services::CredentialService::validate(credential, error));
             EXPECT_FALSE(error.empty());
@@ -188,11 +225,11 @@ TEST_F(CredentialServiceTest, RequiredFieldsRejectAdditionWithoutWritingAndAllow
     for (const auto& invalid : invalidRequiredFields()) {
         auto credential = validationCredential();
         credential.*(invalid.member) = invalid.value;
-        const auto sourceBefore = credential;
+        const auto sourceBefore = passwall::test::clone(credential);
         std::string validationError;
         EXPECT_FALSE(CredentialService::validate(credential, validationError));
         std::string error;
-        EXPECT_FALSE(CredentialService::add(databasePath.string(), *dataKey, credential, error));
+        EXPECT_FALSE(CredentialService::add(databasePath.string(), *dataKey, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
         EXPECT_FALSE(error.empty());
         EXPECT_TRUE(error == validationError);
         EXPECT_TRUE(sameCredential(credential, sourceBefore));
@@ -200,7 +237,7 @@ TEST_F(CredentialServiceTest, RequiredFieldsRejectAdditionWithoutWritingAndAllow
     }
     auto valid = validationCredential();
     std::string error;
-    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, valid, error));
+    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, valid, error, passwall::services::BackupTriggerMode::Generational, &identity));
     EXPECT_TRUE(error.empty());
 }
 
@@ -209,26 +246,186 @@ TEST_F(CredentialServiceTest, RequiredFieldsRejectUpdateWithoutWritingAndAllowRe
     using passwall::services::CredentialService;
     auto original = validationCredential();
     std::string error;
-    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, original, error));
+    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, original, error, passwall::services::BackupTriggerMode::Generational, &identity));
     const auto before = persistentBytes();
     for (const auto& invalid : invalidRequiredFields()) {
-        auto credential = original;
+        auto credential = passwall::test::clone(original);
         credential.*(invalid.member) = invalid.value;
-        const auto sourceBefore = credential;
+        const auto sourceBefore = passwall::test::clone(credential);
         std::string validationError;
         EXPECT_FALSE(CredentialService::validate(credential, validationError));
-        EXPECT_FALSE(CredentialService::update(databasePath.string(), *dataKey, credential, error));
+        EXPECT_FALSE(CredentialService::update(databasePath.string(), *dataKey, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
         EXPECT_FALSE(error.empty());
         EXPECT_TRUE(error == validationError);
         EXPECT_TRUE(sameCredential(credential, sourceBefore));
         EXPECT_TRUE(persistentBytes() == before);
     }
     original.title = "Titre fictif modifié";
-    const auto sourceBefore = original;
-    ASSERT_TRUE(CredentialService::update(databasePath.string(), *dataKey, original, error));
+    const auto sourceBefore = passwall::test::clone(original);
+    ASSERT_TRUE(CredentialService::update(databasePath.string(), *dataKey, original, error, passwall::services::BackupTriggerMode::Generational, &identity));
     EXPECT_TRUE(error.empty());
     EXPECT_TRUE(sameCredential(original, sourceBefore));
 }
+
+#ifdef __linux__
+TEST_F(CredentialServiceTest, KeyProtectionFailurePreventsPublicationAtCreationAndUnlock)
+{
+    using namespace passwall;
+    const std::string master = "test-master-password";
+    const std::span<const unsigned char> password(
+        reinterpret_cast<const unsigned char*>(master.data()), master.size());
+    core::SecureBuffer output(32);
+    services::VaultKeyMetadata candidate = metadata;
+    for (int stage = 1; stage <= 6; ++stage) {
+        ScopedNoaccessRefusal refusal(stage);
+        EXPECT_EQ(services::VaultKeyService::create(password, candidate, output),
+            core::CryptoError::MemoryAccessProtectionFailed);
+        EXPECT_EQ(denyNoaccessCountdown, 0);
+        EXPECT_TRUE(output.empty());
+        EXPECT_EQ(candidate.vaultId, (services::VaultKeyMetadata{}.vaultId));
+        EXPECT_EQ(candidate.wrappedDek, (services::VaultKeyMetadata{}.wrappedDek));
+    }
+    for (int stage = 1; stage <= 4; ++stage) {
+        ScopedNoaccessRefusal refusal(stage);
+        EXPECT_EQ(services::VaultKeyService::unlock(password, metadata, output),
+            core::CryptoError::MemoryAccessProtectionFailed);
+        EXPECT_EQ(denyNoaccessCountdown, 0);
+        EXPECT_TRUE(output.empty());
+    }
+    ASSERT_EQ(services::VaultKeyService::unlock(password, metadata, output), core::CryptoError::None);
+    EXPECT_TRUE(output.sealed());
+}
+
+TEST_F(CredentialServiceTest, KeyProtectionFailureDiscardsReadAndPartialSummaryResults)
+{
+    using namespace passwall::services;
+    auto first = validationCredential();
+    auto second = validationCredential();
+    second.title = "Second fictitious entry";
+    std::string error;
+    const auto path = databasePath.string();
+    ASSERT_TRUE(CredentialService::add(path, *dataKey, first, error, BackupTriggerMode::Generational, &identity)) << error;
+    ASSERT_TRUE(CredentialService::add(path, *dataKey, second, error, BackupTriggerMode::Generational, &identity)) << error;
+    const auto before = persistentBytes();
+    CredentialEventProbe probe;
+    CredentialFailure failure{};
+    auto loaded = passwall::test::clone(first);
+    {
+        ScopedNoaccessRefusal refusal(1);
+        EXPECT_FALSE(CredentialService::get(path, *dataKey, first.id, loaded, error, &failure));
+        EXPECT_EQ(denyNoaccessCountdown, 0);
+        EXPECT_EQ(failure, CredentialFailure::MemoryProtectionLost);
+        EXPECT_TRUE(dataKey->empty());
+        EXPECT_TRUE(loaded.password.empty()); EXPECT_TRUE(loaded.username.empty());
+    }
+    EXPECT_FALSE(CredentialService::get(path, *dataKey, first.id, loaded, error));
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(path, "test-master-password", *dataKey, error)) << error;
+    std::vector<passwall::models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(path, *dataKey, summaries, error));
+    ASSERT_EQ(summaries.size(), 2u);
+    {
+        ScopedNoaccessRefusal refusal(2); // First decrypted summary succeeds.
+        EXPECT_FALSE(CredentialService::listSummaries(path, *dataKey, summaries, error, &failure));
+        EXPECT_EQ(denyNoaccessCountdown, 0);
+        EXPECT_EQ(failure, CredentialFailure::MemoryProtectionLost);
+        EXPECT_TRUE(dataKey->empty()); EXPECT_TRUE(summaries.empty());
+    }
+    EXPECT_EQ(persistentBytes(), before);
+    EXPECT_TRUE(probe.events.empty());
+}
+
+TEST_F(CredentialServiceTest, KeyProtectionFailureBeforeCommitRevokesKeyAndPreservesDatabase)
+{
+    using namespace passwall::services;
+    auto existing = validationCredential();
+    std::string error;
+    const auto path = databasePath.string();
+    ASSERT_TRUE(CredentialService::add(path, *dataKey, existing, error, BackupTriggerMode::Generational, &identity)) << error;
+    const auto before = persistentBytes();
+    CredentialEventProbe probe;
+    for (int operation = 0; operation < 3; ++operation) {
+        SCOPED_TRACE(operation);
+        auto incoming = validationCredential();
+        const auto initial = passwall::test::clone(incoming);
+        auto changed = passwall::test::clone(existing);
+        changed.password = "fictitious-replacement-password";
+        CredentialFailure failure{};
+        {
+            // For update, fail after encryption, not the initial authenticated
+            // read of the previous entry. The transaction is already active.
+            ScopedNoaccessRefusal refusal(operation == 1 ? 2 : 1);
+            const bool success = operation == 0
+                ? CredentialService::add(path, *dataKey, incoming, error, BackupTriggerMode::Generational, &identity, &failure)
+                : operation == 1
+                    ? CredentialService::update(path, *dataKey, changed, error, BackupTriggerMode::Generational, &identity, &failure)
+                    : CredentialService::remove(path, *dataKey, existing.id, error, BackupTriggerMode::Generational, &identity, &failure);
+            EXPECT_FALSE(success);
+            EXPECT_EQ(denyNoaccessCountdown, 0);
+            EXPECT_EQ(failure, CredentialFailure::MemoryProtectionLost) << error;
+            EXPECT_TRUE(dataKey->empty());
+            EXPECT_TRUE(sameCredential(incoming, initial));
+        }
+        EXPECT_EQ(persistentBytes(), before);
+        EXPECT_TRUE(probe.events.empty());
+        ASSERT_TRUE(VaultLifecycleService::unlockVault(path, "test-master-password", *dataKey, error)) << error;
+        passwall::models::Credential loaded;
+        ASSERT_TRUE(CredentialService::get(path, *dataKey, existing.id, loaded, error)) << error;
+        EXPECT_TRUE(sameCredential(loaded, existing));
+    }
+}
+
+TEST_F(CredentialServiceTest, RealMemlockRefusalPreservesCommittedEntriesAndAllowsRetry)
+{
+    using namespace passwall::services;
+    auto existing = validationCredential();
+    std::string error;
+    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, existing, error, BackupTriggerMode::Generational, &identity)) << error;
+    const auto before = persistentBytes();
+    CredentialEventProbe probe;
+    auto incoming = validationCredential();
+    const auto incomingBefore = passwall::test::clone(incoming);
+    auto changed = passwall::test::clone(existing);
+    changed.password = "fictitious-new-password";
+    auto deniedOutput = passwall::test::clone(incomingBefore);
+    {
+        struct RestoreLimit {
+            rlimit saved{};
+            bool active = false;
+            ~RestoreLimit() { if (active) EXPECT_EQ(::setrlimit(RLIMIT_MEMLOCK, &saved), 0); }
+        } limit;
+        ASSERT_EQ(::getrlimit(RLIMIT_MEMLOCK, &limit.saved), 0);
+        auto denied = limit.saved;
+        denied.rlim_cur = 0;
+        ASSERT_EQ(::setrlimit(RLIMIT_MEMLOCK, &denied), 0);
+        limit.active = true;
+        CredentialFailure failure{};
+        EXPECT_FALSE(CredentialService::add(databasePath.string(), *dataKey, incoming, error, BackupTriggerMode::Generational, &identity, &failure));
+        EXPECT_NE(error.find("verrouiller la mémoire"), std::string::npos) << error;
+        EXPECT_EQ(failure, CredentialFailure::None);
+        EXPECT_TRUE(sameCredential(incoming, incomingBefore));
+        ASSERT_FALSE(dataKey->empty());
+        EXPECT_FALSE(CredentialService::update(databasePath.string(), *dataKey, changed, error, BackupTriggerMode::Generational, &identity, &failure));
+        EXPECT_NE(error.find("verrouiller la mémoire"), std::string::npos) << error;
+        EXPECT_EQ(failure, CredentialFailure::None);
+        ASSERT_FALSE(dataKey->empty());
+        EXPECT_FALSE(CredentialService::remove(databasePath.string(), *dataKey, existing.id, error, BackupTriggerMode::Generational, &identity, &failure));
+        EXPECT_NE(error.find("verrouiller la mémoire"), std::string::npos) << error;
+        EXPECT_EQ(failure, CredentialFailure::None);
+        ASSERT_FALSE(dataKey->empty());
+        EXPECT_FALSE(CredentialService::get(databasePath.string(), *dataKey, existing.id, deniedOutput, error, &failure));
+        EXPECT_TRUE(deniedOutput.password.empty());
+        EXPECT_NE(error.find("verrouiller la mémoire"), std::string::npos) << error;
+        EXPECT_EQ(failure, CredentialFailure::None);
+        EXPECT_TRUE(probe.events.empty());
+        EXPECT_EQ(persistentBytes(), before);
+    }
+    passwall::models::Credential loaded;
+    ASSERT_TRUE(CredentialService::get(databasePath.string(), *dataKey, existing.id, loaded, error)) << error;
+    EXPECT_TRUE(sameCredential(loaded, existing));
+    ASSERT_TRUE(CredentialService::update(databasePath.string(), *dataKey, changed, error, BackupTriggerMode::Generational, &identity)) << error;
+    EXPECT_EQ(probe.events.size(), 1u);
+}
+#endif
 
 TEST_F(CredentialServiceTest, EmitsOneTypedNotificationAfterEachConfirmedCommit)
 {
@@ -239,10 +436,10 @@ TEST_F(CredentialServiceTest, EmitsOneTypedNotificationAfterEachConfirmedCommit)
     auto credential = validationCredential();
     std::string error;
 
-    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, credential, error));
+    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
     credential.title = "Titre fictif modifié après ajout";
-    ASSERT_TRUE(CredentialService::update(databasePath.string(), *dataKey, credential, error));
-    ASSERT_TRUE(CredentialService::remove(databasePath.string(), *dataKey, credential.id, error));
+    ASSERT_TRUE(CredentialService::update(databasePath.string(), *dataKey, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
+    ASSERT_TRUE(CredentialService::remove(databasePath.string(), *dataKey, credential.id, error, passwall::services::BackupTriggerMode::Generational, &identity));
 
     ASSERT_EQ(probe.events.size(), 3u);
     const QString expectedPath = QString::fromStdString(databasePath.string());
@@ -259,7 +456,7 @@ TEST_F(CredentialServiceTest, RejectedMutationDoesNotNotify)
     std::string error;
 
     EXPECT_FALSE(passwall::services::CredentialService::add(
-        databasePath.string(), *dataKey, credential, error));
+        databasePath.string(), *dataKey, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
     EXPECT_TRUE(probe.events.empty());
 }
 
@@ -274,9 +471,9 @@ TEST_F(CredentialServiceTest, RequiredFieldsPreserveExactPasswordsAndOptionalFie
         credential.title = "  Titre fictif  ";
         credential.username = "\xC2\xA0utilisateur-fictif\xC2\xA0";
         credential.password = password;
-        const auto sourceBefore = credential;
+        const auto sourceBefore = passwall::test::clone(credential);
         std::string error;
-        ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, credential, error));
+        ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
         EXPECT_TRUE(credential.title == sourceBefore.title);
         EXPECT_TRUE(credential.username == sourceBefore.username);
         EXPECT_TRUE(credential.password == password);
@@ -284,8 +481,8 @@ TEST_F(CredentialServiceTest, RequiredFieldsPreserveExactPasswordsAndOptionalFie
         ASSERT_TRUE(CredentialService::get(databasePath.string(), *dataKey, credential.id, loaded, error));
         EXPECT_TRUE(sameCredential(loaded, credential));
         credential.password = password + " ";
-        const auto beforeUpdate = credential;
-        ASSERT_TRUE(CredentialService::update(databasePath.string(), *dataKey, credential, error));
+        const auto beforeUpdate = passwall::test::clone(credential);
+        ASSERT_TRUE(CredentialService::update(databasePath.string(), *dataKey, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
         EXPECT_TRUE(sameCredential(credential, beforeUpdate));
         ASSERT_TRUE(CredentialService::get(databasePath.string(), *dataKey, credential.id, loaded, error));
         EXPECT_TRUE(sameCredential(loaded, credential));
@@ -294,28 +491,156 @@ TEST_F(CredentialServiceTest, RequiredFieldsPreserveExactPasswordsAndOptionalFie
     }
 }
 
-TEST_F(CredentialServiceTest, RequiredFieldsKeepAllExistingFieldSizeLimits)
+TEST_F(CredentialServiceTest, R034FieldLimitsRejectAddAndUpdateWithoutWriting)
 {
     using passwall::models::Credential;
     using passwall::services::CredentialService;
     auto original = validationCredential();
     std::string error;
-    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, original, error));
+    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, original, error, passwall::services::BackupTriggerMode::Generational, &identity));
     const auto before = persistentBytes();
-    for (const auto member : {&Credential::title, &Credential::url, &Credential::username,
-                              &Credential::password, &Credential::notes}) {
-        auto credential = original;
-        (credential.*member).assign(1024 * 1024 + 1, 'x');
-        const auto sourceBefore = credential;
-        EXPECT_FALSE(CredentialService::add(databasePath.string(), *dataKey, credential, error));
-        EXPECT_TRUE(error == "Un champ dépasse la taille maximale autorisée.");
-        EXPECT_FALSE(CredentialService::update(databasePath.string(), *dataKey, credential, error));
-        EXPECT_TRUE(error == "Un champ dépasse la taille maximale autorisée.");
+    CredentialEventProbe events;
+    struct Field { Credential::Field Credential::*member; std::size_t maximum; };
+    constexpr Field fields[]{{&Credential::title, 50}, {&Credential::url, 2048},
+        {&Credential::username, 256}, {&Credential::password, 256}, {&Credential::notes, 1024}};
+    for (const auto& field : fields) {
+        auto credential = passwall::test::clone(original);
+        (credential.*field.member).assign(field.maximum + 1, 'x');
+        const auto sourceBefore = passwall::test::clone(credential);
+        std::string validationError;
+        ASSERT_FALSE(CredentialService::validate(credential, validationError));
+        EXPECT_FALSE(CredentialService::add(databasePath.string(), *dataKey, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
+        EXPECT_EQ(error, validationError);
+        EXPECT_FALSE(CredentialService::update(databasePath.string(), *dataKey, credential, error, passwall::services::BackupTriggerMode::Generational, &identity));
+        EXPECT_EQ(error, validationError);
         EXPECT_TRUE(sameCredential(credential, sourceBefore));
         EXPECT_TRUE(persistentBytes() == before);
+        EXPECT_TRUE(events.events.empty());
     }
-    original.notes.assign(1024 * 1024, 'x');
-    ASSERT_TRUE(CredentialService::update(databasePath.string(), *dataKey, original, error));
+    original.notes.assign(1024, 'x');
+    ASSERT_TRUE(CredentialService::update(databasePath.string(), *dataKey, original, error, passwall::services::BackupTriggerMode::Generational, &identity));
+}
+
+TEST(CredentialValidationTest, R034CountsUnicodeScalarsAndRejectsMalformedUtf8InEveryField)
+{
+    using passwall::models::Credential;
+    using passwall::services::CredentialService;
+    struct Field { Credential::Field Credential::*member; std::size_t maximum; };
+    constexpr Field fields[]{{&Credential::title, 50}, {&Credential::url, 2048},
+        {&Credential::username, 256}, {&Credential::password, 256}, {&Credential::notes, 1024}};
+    std::string error;
+    for (const auto& field : fields) {
+        for (const char* scalar : {"x", "\xC3\xA9", "\xE2\x82\xAC", "\xF0\x9F\x94\x91"}) {
+            auto credential = validationCredential();
+            auto& text = credential.*field.member;
+            text.clear();
+            for (std::size_t i = 0; i < field.maximum; ++i) text += scalar;
+            const auto before = passwall::test::clone(credential);
+            ASSERT_TRUE(CredentialService::validate(credential, error)) << error;
+            EXPECT_TRUE(sameCredential(credential, before));
+            text += scalar;
+            EXPECT_FALSE(CredentialService::validate(credential, error));
+        }
+        for (const char* malformed : {"\x80", "\xC0\xAF", "\xE0\x80\x80", "\xED\xA0\x80",
+                                     "\xF0\x80\x80\x80", "\xF4\x90\x80\x80", "\xF0\x9F", "\xFF"}) {
+            auto credential = validationCredential();
+            credential.*field.member = malformed;
+            const auto before = passwall::test::clone(credential);
+            EXPECT_FALSE(CredentialService::validate(credential, error));
+            EXPECT_TRUE(sameCredential(credential, before));
+        }
+    }
+    auto credential = validationCredential();
+    credential.password = std::string("a\0b", 3); // no normalization/truncation of secret bytes
+    EXPECT_TRUE(CredentialService::validate(credential, error));
+    credential.password = "e\xCC\x81"; // two code points, not one grapheme
+    EXPECT_TRUE(CredentialService::validate(credential, error));
+}
+
+TEST_F(CredentialServiceTest, R034MaximumSerializedEntryRoundTripsWithoutTruncation)
+{
+    using namespace passwall;
+    const auto repeat = [](std::size_t count) {
+        std::string result;
+        for (std::size_t i = 0; i < count; ++i) result += "\xF0\x9F\x94\x91";
+        return result;
+    };
+    models::Credential entry;
+    entry.title = repeat(50); entry.url = repeat(2048); entry.username = repeat(256);
+    entry.password = repeat(256); entry.notes = repeat(1024);
+    std::string error;
+    ASSERT_TRUE(services::CredentialService::add(databasePath.string(), *dataKey, entry, error,
+        services::BackupTriggerMode::Generational, &identity)) << error;
+    models::Credential loaded;
+    ASSERT_TRUE(services::CredentialService::get(databasePath.string(), *dataKey, entry.id, loaded, error)) << error;
+    EXPECT_TRUE(sameCredential(loaded, entry));
+    ASSERT_TRUE(services::CredentialService::update(databasePath.string(), *dataKey, entry, error,
+        services::BackupTriggerMode::Generational, &identity)) << error;
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(databasePath.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
+    std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> db(raw, sqlite3_close_v2);
+    sqlite3_stmt* statement = nullptr;
+    ASSERT_EQ(sqlite3_prepare_v2(raw, "SELECT length(ciphertext) FROM entries;", -1, &statement, nullptr), SQLITE_OK);
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> query(statement, sqlite3_finalize);
+    ASSERT_EQ(sqlite3_step(statement), SQLITE_ROW);
+    EXPECT_EQ(sqlite3_column_int(statement, 0), 14576);
+    query.reset(); db.reset();
+    core::SecureBuffer unlocked(0);
+    ASSERT_TRUE(services::VaultLifecycleService::unlockVault(databasePath.string(), "test-master-password", unlocked, error)) << error;
+    ASSERT_TRUE(services::CredentialService::get(databasePath.string(), unlocked, entry.id, loaded, error));
+    EXPECT_TRUE(sameCredential(loaded, entry));
+}
+
+TEST_F(CredentialServiceTest, R034AuthenticatedButInvalidPlaintextIsRefused)
+{
+    using namespace passwall;
+    auto entry = validationCredential();
+    std::string error;
+    ASSERT_TRUE(services::CredentialService::add(databasePath.string(), *dataKey, entry, error,
+        services::BackupTriggerMode::Generational, &identity)) << error;
+    // Independently construct V1 plaintext + AAD. A valid AEAD tag is not
+    // sufficient to accept a malformed or out-of-policy entry.
+    std::array<unsigned char, 52> aad{};
+    std::copy(metadata.vaultId.begin(), metadata.vaultId.end(), aad.begin());
+    std::copy(entry.id.begin(), entry.id.end(), aad.begin() + 16);
+    aad[32] = 1;
+    constexpr char purpose[] = "PW-ENTRY-ENC-v1";
+    static_assert(sizeof(purpose) == 16);
+    std::copy_n(purpose, sizeof(purpose), aad.begin() + 36);
+    for (const std::string title : {std::string(51, 't'), std::string("\xED\xA0\x80"), std::string(" ")}) {
+        const std::array<std::string, 5> fields{title, "", "u", "p", ""};
+        std::vector<unsigned char> plain{'P','W','C','1'};
+        for (const auto& field : fields) {
+            const auto length = static_cast<std::uint32_t>(field.size());
+            for (unsigned shift = 0; shift < 32; shift += 8)
+                plain.push_back(static_cast<unsigned char>(length >> shift));
+        }
+        for (const auto& field : fields) plain.insert(plain.end(), field.begin(), field.end());
+        core::EncryptedData encrypted;
+        auto access = dataKey->readAccess();
+        ASSERT_TRUE(access);
+        ASSERT_EQ(core::CryptoEngine::encrypt(plain, aad,
+            access.bytes(), encrypted), core::CryptoError::None);
+        ASSERT_TRUE(access.finish());
+        sqlite3* raw = nullptr;
+        ASSERT_EQ(sqlite3_open(databasePath.c_str(), &raw), SQLITE_OK);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> db(raw, sqlite3_close_v2);
+        sqlite3_stmt* statement = nullptr;
+        ASSERT_EQ(sqlite3_prepare_v2(raw, "UPDATE entries SET nonce=?,ciphertext=?;", -1, &statement, nullptr), SQLITE_OK);
+        std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> query(statement, sqlite3_finalize);
+        ASSERT_EQ(sqlite3_bind_blob(statement, 1, encrypted.nonce.data(), static_cast<int>(encrypted.nonce.size()), SQLITE_TRANSIENT), SQLITE_OK);
+        ASSERT_EQ(sqlite3_bind_blob(statement, 2, encrypted.ciphertext.data(), static_cast<int>(encrypted.ciphertext.size()), SQLITE_TRANSIENT), SQLITE_OK);
+        ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE);
+        query.reset(); db.reset();
+        auto rejected = validationCredential();
+        services::CredentialFailure failure{};
+        EXPECT_FALSE(services::CredentialService::get(databasePath.string(), *dataKey, entry.id, rejected, error, &failure));
+        EXPECT_EQ(failure, services::CredentialFailure::UnsafeVault);
+        EXPECT_TRUE(rejected.title.empty()); EXPECT_TRUE(rejected.password.empty());
+        core::SecureBuffer unlocked(0);
+        EXPECT_FALSE(services::VaultLifecycleService::unlockVault(databasePath.string(), "test-master-password", unlocked, error));
+        EXPECT_TRUE(unlocked.empty());
+    }
 }
 
 TEST_F(CredentialServiceTest, CompleteCredentialLifecycle) {
@@ -334,7 +659,7 @@ TEST_F(CredentialServiceTest, CompleteCredentialLifecycle) {
 
     ASSERT_TRUE(
         CredentialService::add(
-            databasePath.string(), *dataKey, original, error))
+            databasePath.string(), *dataKey, original, error, passwall::services::BackupTriggerMode::Generational, &identity))
         << error;
 
     EXPECT_NE(
@@ -388,14 +713,14 @@ TEST_F(CredentialServiceTest, CompleteCredentialLifecycle) {
             wrongKeyError));
 
     // 5. Modifier l'identifiant.
-    Credential updated = loaded;
+    Credential updated = passwall::test::clone(loaded);
     updated.title = "Compte modifié";
     updated.password = "nouveau-secret-74z";
     updated.notes = "Note mise à jour";
 
     ASSERT_TRUE(
         CredentialService::update(
-            databasePath.string(), *dataKey, updated, error))
+            databasePath.string(), *dataKey, updated, error, passwall::services::BackupTriggerMode::Generational, &identity))
         << error;
 
     Credential reloaded;
@@ -437,7 +762,7 @@ const std::string databaseContents{
             databasePath.string(),
             *dataKey,
             original.id,
-            error))
+            error, passwall::services::BackupTriggerMode::Generational, &identity))
         << error;
 
     credentials.clear();
@@ -473,7 +798,7 @@ TEST_F(CredentialServiceTest, GetClearsPreviousOutputWhenUnlockKeyIsInvalid) {
     stored.password = "stored-secret";
 
     ASSERT_TRUE(services::CredentialService::add(
-        databasePath.string(), *dataKey, stored, error)) << error;
+        databasePath.string(), *dataKey, stored, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
 
     models::Credential output;
     output.title = "Ancien titre";
@@ -510,7 +835,7 @@ TEST_F(CredentialServiceTest, ListClearsPreviousResultsWhenUnlockKeyIsInvalid) {
     stored.password = "stored-secret";
 
     ASSERT_TRUE(services::CredentialService::add(
-        databasePath.string(), *dataKey, stored, error)) << error;
+        databasePath.string(), *dataKey, stored, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
 
     std::vector<models::Credential> output(1);
     output.front().title = "Ancien titre";
@@ -547,9 +872,9 @@ TEST_F(CredentialServiceTest, ListsSummariesWithoutSecrets) {
     second.notes = "Secondes notes";
 
     ASSERT_TRUE(services::CredentialService::add(
-        databasePath.string(), *dataKey, first, error)) << error;
+        databasePath.string(), *dataKey, first, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
     ASSERT_TRUE(services::CredentialService::add(
-        databasePath.string(), *dataKey, second, error)) << error;
+        databasePath.string(), *dataKey, second, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
 
     std::vector<models::CredentialSummary> summaries;
     ASSERT_TRUE(services::CredentialService::listSummaries(
@@ -570,16 +895,16 @@ TEST_F(CredentialServiceTest, ListsSummariesWithoutSecrets) {
     const auto* firstSummary = findSummary(first.id);
     ASSERT_NE(firstSummary, nullptr);
     EXPECT_EQ(firstSummary->version, first.version);
-    EXPECT_EQ(firstSummary->title, first.title);
-    EXPECT_EQ(firstSummary->url, first.url);
-    EXPECT_EQ(firstSummary->username, first.username);
+    EXPECT_EQ(firstSummary->title.view(), first.title.view());
+    EXPECT_EQ(firstSummary->url.view(), first.url.view());
+    EXPECT_EQ(firstSummary->username.view(), first.username.view());
 
     const auto* secondSummary = findSummary(second.id);
     ASSERT_NE(secondSummary, nullptr);
     EXPECT_EQ(secondSummary->version, second.version);
-    EXPECT_EQ(secondSummary->title, second.title);
-    EXPECT_EQ(secondSummary->url, second.url);
-    EXPECT_EQ(secondSummary->username, second.username);
+    EXPECT_EQ(secondSummary->title.view(), second.title.view());
+    EXPECT_EQ(secondSummary->url.view(), second.url.view());
+    EXPECT_EQ(secondSummary->username.view(), second.username.view());
 }
 
 TEST_F(CredentialServiceTest, ListSummariesClearsPreviousResultsWhenUnlockKeyIsInvalid) {
@@ -594,7 +919,7 @@ TEST_F(CredentialServiceTest, ListSummariesClearsPreviousResultsWhenUnlockKeyIsI
     stored.notes = "Notes confidentielles";
 
     ASSERT_TRUE(services::CredentialService::add(
-        databasePath.string(), *dataKey, stored, error)) << error;
+        databasePath.string(), *dataKey, stored, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
 
     std::vector<models::CredentialSummary> output(1);
     output.front().title = "Ancien titre";
@@ -630,9 +955,9 @@ TEST_F(CredentialServiceTest,
     second.password = "second-secret";
 
     ASSERT_TRUE(services::CredentialService::add(
-        databasePath.string(), *dataKey, first, error)) << error;
+        databasePath.string(), *dataKey, first, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
     ASSERT_TRUE(services::CredentialService::add(
-        databasePath.string(), *dataKey, second, error)) << error;
+        databasePath.string(), *dataKey, second, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
 
     sqlite3* database = nullptr;
     ASSERT_EQ(sqlite3_open(databasePath.c_str(), &database), SQLITE_OK);
@@ -702,6 +1027,140 @@ TEST_F(CredentialServiceTest,
     EXPECT_FALSE(listError.empty());
 }
 
+TEST_F(CredentialServiceTest, ManagedCopiesAreReadableButNeverMutatedByBusinessServices) {
+    using namespace passwall;
+    using services::CredentialService;
+    std::string error;
+    auto original = validationCredential();
+    ASSERT_TRUE(CredentialService::add(databasePath.string(), *dataKey, original, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
+    QTemporaryDir root;
+    ASSERT_TRUE(root.isValid());
+    const QString series = root.filePath(QString(32, QChar('a')) + '/' + QString(64, QChar('b')));
+    ASSERT_TRUE(QDir().mkpath(series));
+    const QString managed = series + "/generation_1_2026-11-25_00-00-00.pwdb";
+    const auto path = managed.toStdString();
+    ASSERT_TRUE(QFile::copy(QString::fromStdString(databasePath.string()), managed));
+    ASSERT_TRUE(QFile::setPermissions(managed, QFileDevice::ReadOwner));
+    const auto contents = persistentBytes();
+    const auto unchanged = [&] {
+        QFile file(managed);
+        EXPECT_TRUE(file.open(QIODevice::ReadOnly));
+        EXPECT_EQ(file.readAll().toStdString(), contents);
+    };
+    core::SecureBuffer opened(0);
+    services::VaultFileIdentity managedIdentity;
+    ASSERT_TRUE(services::VaultLifecycleService::unlockVault(path, "test-master-password", opened, error, &managedIdentity)) << error;
+    ASSERT_FALSE(managedIdentity.vaultId.isEmpty());
+    std::vector<models::CredentialSummary> summaries;
+    ASSERT_TRUE(CredentialService::listSummaries(path, opened, summaries, error)) << error;
+    ASSERT_EQ(summaries.size(), 1u);
+    models::Credential read;
+    ASSERT_TRUE(CredentialService::get(path, opened, original.id, read, error)) << error;
+    EXPECT_EQ(read.password, original.password);
+    ASSERT_TRUE(CredentialService::authenticateAll(path, opened, error)) << error;
+    CredentialEventProbe events;
+    {
+        auto changed = passwall::test::clone(original); changed.title = "Refused change";
+        EXPECT_FALSE(CredentialService::update(path, opened, changed, error, services::BackupTriggerMode::Generational, &managedIdentity));
+        EXPECT_FALSE(CredentialService::add(path, opened, changed, error, services::BackupTriggerMode::Generational, &managedIdentity));
+        EXPECT_FALSE(CredentialService::remove(path, opened, original.id, error, services::BackupTriggerMode::Generational, &managedIdentity));
+    }
+    EXPECT_FALSE(storage::VaultStorage::writeMetadata(path, metadata, error));
+    EXPECT_FALSE(storage::VaultStorage::createSchema((series + "/new.pwdb").toStdString(), error));
+    core::SecureBuffer refusedKey(0);
+    EXPECT_FALSE(services::VaultLifecycleService::createVault((series + "/new-vault.pwdb").toStdString(),
+        "test-master-password", refusedKey, error));
+    EXPECT_FALSE(QFile::exists(series + "/new-vault.pwdb"));
+    EXPECT_FALSE(QFile::exists(series + "/new.pwdb"));
+    EXPECT_TRUE(events.events.empty());
+    unchanged();
+    // Refusal is enforced even if the managed file is OS-writable.
+    ASSERT_TRUE(QFile::setPermissions(managed, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+    EXPECT_FALSE(CredentialService::remove(path, opened, original.id, error, services::BackupTriggerMode::Generational, &managedIdentity));
+    EXPECT_TRUE(events.events.empty()); unchanged();
+#ifdef Q_OS_UNIX
+    // A second physical name outside the managed zone must not allow an ordinary
+    // read-write connection to the same backup, even for a logical read.
+    const auto alias = root.filePath("alias.pwdb");
+    std::error_code linkError;
+    fs::create_hard_link(fs::path(path), fs::path(alias.toStdString()), linkError);
+    ASSERT_FALSE(linkError) << linkError.message();
+    services::VaultKeyMetadata aliasedMetadata;
+    EXPECT_FALSE(storage::VaultStorage::readMetadata(alias.toStdString(), aliasedMetadata, error));
+    EXPECT_FALSE(CredentialService::remove(alias.toStdString(), opened, original.id, error,
+        services::BackupTriggerMode::Generational, &managedIdentity));
+    EXPECT_TRUE(events.events.empty()); unchanged();
+    ASSERT_TRUE(QFile::remove(alias));
+#endif
+    const auto copy = root.filePath("working.pwdb");
+    ASSERT_TRUE(QFile::copy(managed, copy));
+    core::SecureBuffer copyKey(0);
+    services::VaultFileIdentity copyIdentity;
+    ASSERT_TRUE(services::VaultLifecycleService::unlockVault(copy.toStdString(),
+        "test-master-password", copyKey, error, &copyIdentity)) << error;
+    auto changed = passwall::test::clone(original); changed.title = "Independent working copy";
+    ASSERT_TRUE(CredentialService::update(copy.toStdString(), copyKey, changed, error,
+        services::BackupTriggerMode::Generational, &copyIdentity)) << error;
+    EXPECT_EQ(events.events.size(), 1u); unchanged();
+}
+TEST_F(CredentialServiceTest, ManagedConsultationRefusesSQLiteCompanionsWithoutDeletingThem) {
+    using namespace passwall;
+    QTemporaryDir root;
+    ASSERT_TRUE(root.isValid());
+    const QString series = root.filePath(QString(32, QChar('a')) + '/' + QString(64, QChar('b')));
+    ASSERT_TRUE(QDir().mkpath(series));
+    const QString managed = series + "/generation_2_2026-11-25_00-00-00.pwdb";
+    ASSERT_TRUE(QFile::copy(QString::fromStdString(databasePath.string()), managed));
+    for (const auto* suffix : {"-journal", "-wal", "-shm"}) {
+        const QString path = managed + suffix;
+        QFile companion(path);
+        ASSERT_TRUE(companion.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+        ASSERT_EQ(companion.write("keep", 4), 4); companion.close();
+        std::string error;
+        services::VaultKeyMetadata output;
+        EXPECT_FALSE(storage::VaultStorage::readMetadata(managed.toStdString(), output, error));
+        ASSERT_TRUE(companion.open(QIODevice::ReadOnly));
+        EXPECT_EQ(companion.readAll(), QByteArray("keep")); companion.close();
+        ASSERT_TRUE(companion.remove());
+    }
+    QFile file(managed); ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll().toStdString(), persistentBytes());
+}
+TEST_F(CredentialServiceTest, ManagedConsultationRejectsWalHeaderBeforeOpeningSQLite) {
+    using namespace passwall;
+    QTemporaryDir root;
+    ASSERT_TRUE(root.isValid());
+    const QString series = root.filePath(QString(32, QChar('a')) + '/' + QString(64, QChar('b')));
+    ASSERT_TRUE(QDir().mkpath(series));
+    const QString managed = series + "/generation_3_2026-11-25_00-00-00.pwdb";
+    ASSERT_TRUE(QFile::copy(QString::fromStdString(databasePath.string()), managed));
+    QFile file(managed);
+    ASSERT_TRUE(file.open(QIODevice::ReadWrite));
+    ASSERT_TRUE(file.seek(18));
+    ASSERT_EQ(file.write(QByteArray(2, '\x02')), 2);
+    ASSERT_TRUE(file.flush());
+    ASSERT_TRUE(file.seek(0));
+    const auto before = file.readAll();
+    file.close();
+    std::string error;
+    services::VaultKeyMetadata output;
+    EXPECT_FALSE(storage::VaultStorage::readMetadata(managed.toStdString(), output, error));
+    EXPECT_FALSE(QFile::exists(managed + "-wal"));
+    EXPECT_FALSE(QFile::exists(managed + "-shm"));
+    EXPECT_FALSE(QFile::exists(managed + "-journal"));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), before);
+}
+TEST(ManagedBackupZoneTest, RecognizesOldRootsAndRenamedFilesInsideSeriesWithoutRegistry) {
+    const auto family = QString(32, QChar('a'));
+    const auto series = QString(64, QChar('B'));
+    const auto relative = family + '/' + series;
+    EXPECT_TRUE(passwall::services::isManagedBackupZone("/old-root/" + relative + "/renamed.pwdb"));
+    EXPECT_TRUE(passwall::services::isManagedBackupZone("/new-root/" + relative + "/nested/copy.pwdb"));
+    EXPECT_FALSE(passwall::services::isManagedBackupZone("/outside/working.pwdb"));
+    EXPECT_FALSE(passwall::services::isManagedBackupZone("/outside/" + family + "/bad-series/copy.pwdb"));
+}
+
 TEST_F(CredentialServiceTest, PersistsCredentialAfterVaultReopen) {
     using namespace passwall;
 
@@ -714,7 +1173,7 @@ TEST_F(CredentialServiceTest, PersistsCredentialAfterVaultReopen) {
     original.notes = "Donnée conservée";
 
     ASSERT_TRUE(services::CredentialService::add(
-        databasePath.string(), *dataKey, original, error)) << error;
+        databasePath.string(), *dataKey, original, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
 
     // Relire les métadonnées depuis le fichier SQLite.
     services::VaultKeyMetadata reopenedMetadata;
@@ -757,7 +1216,7 @@ TEST_F(CredentialServiceTest, RejectsTamperedCiphertext) {
     original.password = "tamper-secret";
 
     ASSERT_TRUE(services::CredentialService::add(
-        databasePath.string(), *dataKey, original, error)) << error;
+        databasePath.string(), *dataKey, original, error, passwall::services::BackupTriggerMode::Generational, &identity)) << error;
 
     sqlite3* database = nullptr;
     ASSERT_EQ(sqlite3_open(databasePath.c_str(), &database), SQLITE_OK);
@@ -817,9 +1276,86 @@ TEST_F(CredentialServiceTest, RejectsTamperedCiphertext) {
     models::Credential rejected;
     std::string tamperError;
 
+    services::CredentialFailure failure{};
     EXPECT_FALSE(services::CredentialService::get(
-        databasePath.string(), *dataKey, original.id, rejected, tamperError));
+        databasePath.string(), *dataKey, original.id, rejected, tamperError, &failure));
+    EXPECT_EQ(failure, services::CredentialFailure::UnsafeVault);
+    EXPECT_FALSE(services::CredentialService::update(databasePath.string(), *dataKey,
+        original, tamperError, services::BackupTriggerMode::Generational, &identity, &failure));
+    EXPECT_EQ(failure, services::CredentialFailure::UnsafeVault);
+    EXPECT_TRUE(dataKey->empty());
+    EXPECT_FALSE(services::VaultLifecycleService::unlockVault(databasePath.string(),
+        "test-master-password", *dataKey, tamperError));
+    EXPECT_TRUE(dataKey->empty());
+}
+
+
+TEST_F(CredentialServiceTest, R033UnlockRefusesStructuralIntegrityFailure) {
+    using namespace passwall;
+    std::string error;
+    models::Credential entry;
+    entry.title = "Fictitious"; entry.username = "test"; entry.password = "fictitious";
+    ASSERT_TRUE(services::CredentialService::add(databasePath.string(), *dataKey,
+        entry, error, services::BackupTriggerMode::Generational, &identity)) << error;
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open(databasePath.c_str(), &raw), SQLITE_OK);
+    const int result = sqlite3_exec(raw,
+        "PRAGMA ignore_check_constraints=ON; UPDATE entries SET entry_version=0;",
+        nullptr, nullptr, nullptr);
+    ASSERT_EQ(sqlite3_close(raw), SQLITE_OK);
+    ASSERT_EQ(result, SQLITE_OK);
+    core::SecureBuffer reopened(0);
+    EXPECT_FALSE(services::VaultLifecycleService::unlockVault(databasePath.string(),
+        "test-master-password", reopened, error));
+    EXPECT_TRUE(reopened.empty());
+    EXPECT_NE(error.find("integrity_check"), std::string::npos) << error;
 }
 
 
 } // namespace
+
+#ifdef __linux__
+TEST(CredentialValidationTest, PackedRecordOwnsLockedBytesAndRejectsReplacementWithoutLosingOldRecord)
+{
+    using passwall::models::Credential;
+    static_assert(!std::is_copy_constructible_v<Credential>);
+    static_assert(!std::is_copy_assignable_v<Credential>);
+    auto lockedKiB = []() -> long {
+        std::ifstream status("/proc/self/status");
+        std::string label;
+        while (status >> label) {
+            if (label == "VmLck:") { long value = -1; return status >> value ? value : -1; }
+            std::string line; std::getline(status, line);
+        }
+        return -1;
+    };
+    const auto baseline = lockedKiB();
+    ASSERT_GE(baseline, 0);
+    {
+        Credential entry;
+        entry.assignFields({"fictitious-title", "https://example.test", "fictitious-user", "fictitious-secret", "fictitious-notes"});
+        const auto allocated = lockedKiB();
+        ASSERT_GT(allocated, baseline);
+        EXPECT_EQ(entry.url.data(), entry.title.data()+entry.title.size());
+        EXPECT_EQ(entry.username.data(), entry.url.data()+entry.url.size());
+        EXPECT_EQ(entry.password.data(), entry.username.data()+entry.username.size());
+        EXPECT_EQ(entry.notes.data(), entry.password.data()+entry.password.size());
+        auto moved = std::move(entry);
+        EXPECT_TRUE(entry.password.empty());
+        EXPECT_EQ(lockedKiB(), allocated);
+        struct Limit {
+            rlimit old{};
+            bool changed = false;
+            ~Limit() { if (changed) EXPECT_EQ(::setrlimit(RLIMIT_MEMLOCK, &old), 0); }
+        } limit;
+        ASSERT_EQ(::getrlimit(RLIMIT_MEMLOCK, &limit.old), 0);
+        auto denied = limit.old; denied.rlim_cur = 0;
+        ASSERT_EQ(::setrlimit(RLIMIT_MEMLOCK, &denied), 0);
+        limit.changed = true;
+        EXPECT_THROW(moved.password = "fictitious-replacement", passwall::core::MemoryProtectionError);
+        EXPECT_EQ(moved.password.view(), "fictitious-secret");
+        EXPECT_EQ(lockedKiB(), allocated);
+    }
+    EXPECT_EQ(lockedKiB(), baseline);
+}
+#endif

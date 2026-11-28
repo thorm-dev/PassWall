@@ -1,4 +1,3 @@
-
 #include <sodium.h>
 
 #include <array>

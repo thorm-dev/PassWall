@@ -14,7 +14,8 @@
 #include <poll.h>
 
 namespace {
-std::string source;
+std::string source, postReceiptPath;
+bool postReceiptTampered = false;
 bool paused = false, linked = false;
 std::string rotationMode, rotationDirectory;
 bool rotationUnlinked = false;
@@ -81,7 +82,8 @@ void barrier()
     const int fd = ::open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd >= 0) ::close(fd);
     const auto resume = source + ".resume";
-    for (int attempt = 0; attempt < 5000 && ::access(resume.c_str(), F_OK) != 0; ++attempt)
+    const int limit = mode("held-after.pwdb") ? 15000 : 5000;
+    for (int attempt = 0; attempt < limit && ::access(resume.c_str(), F_OK) != 0; ++attempt)
         ::usleep(1000);
 }
 }
@@ -138,10 +140,29 @@ extern "C" int __wrap_linkat(int from, const char* oldName, int to, const char* 
             const bool written = passwall::test_io::writeAll(replacement, "unknown", 7);
             if (::close(replacement) != 0 || !written) ::_exit(93);
         }
+        if (n > 0 && mode("postreceipt.pwdb"))
+            postReceiptPath = std::string(path, n) + "/" + name;
         if (mode("after.pwdb")) barrier();
         if (mode("crash.pwdb")) ::_exit(7);
     }
     return code;
+}
+// Only this probe and this fictitious source name: after the worker has
+// encoded and written its genuine terminal receipt, change the final file
+// before returning to main and exiting. The parent must independently hash.
+extern "C" ssize_t __real_write(int, const void*, size_t);
+extern "C" ssize_t __wrap_write(int fd, const void* data, size_t size)
+{
+    const auto count = __real_write(fd, data, size);
+    const int saved = errno;
+    if (fd == STDOUT_FILENO && !postReceiptTampered && !postReceiptPath.empty()
+        && count > 0 && static_cast<const char*>(data)[count-1] == '\n') {
+        postReceiptTampered = true;
+        const int file = ::open(postReceiptPath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW);
+        if (file < 0 || __real_write(file, "!", 1) != 1 || ::close(file) != 0) ::_exit(94);
+    }
+    errno = saved;
+    return count;
 }
 extern "C" int __real_fsync(int);
 extern "C" int __wrap_fsync(int fd)

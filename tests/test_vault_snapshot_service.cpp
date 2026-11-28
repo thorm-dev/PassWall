@@ -1,6 +1,7 @@
 #include "services/vault_snapshot_service.hpp"
 #include "services/vault_lifecycle_service.hpp"
 #include "services/credential_service.hpp"
+#include "services/vault_file_identity.hpp"
 #include "storage/sqlite_connection_config.hpp"
 #include "storage/vault_operation_guard.hpp"
 #include "storage/vault_storage.hpp"
@@ -17,6 +18,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <cstdio>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -24,6 +26,7 @@
 #include <string>
 #include <vector>
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -46,7 +49,8 @@ enum class Fault {
     None, Open, Prepare, Init, StepIo, Finish, BusyOnce, LockedOnce,
     BusyPersistent, LockedPersistent, PartialThenBusy, BusyBetweenProgress,
     Integrity, IntegrityResult, UnsupportedFilesystem, FileSync,
-    DirectorySyncBefore, DirectorySyncAfter, Link, DestinationRace, Cleanup
+    DirectorySyncBefore, DirectorySyncAfter, Link, DestinationRace, Cleanup,
+    RenameUnsupported, RenameRace
 };
 
 struct Probe {
@@ -71,7 +75,10 @@ struct Probe {
     bool closeWithStatement = false;
     bool closeWithBackup = false;
     bool destinationUsedDuringBackup = false;
-    bool linked = false;
+    bool linked = false; // publication, by link or rename
+    long filesystemOverride = 0;
+    int linkCalls = 0;
+    int renameCalls = 0;
     bool temporaryPrivate = false;
     bool stepCompleted = false;
     bool callbackRan = false;
@@ -111,6 +118,22 @@ bool policyMatches(sqlite3* database)
     constexpr const char* queries[] = {"PRAGMA main.journal_mode;", "PRAGMA main.synchronous;",
         "PRAGMA main.secure_delete;", "PRAGMA temp_store;", "PRAGMA busy_timeout;"};
     constexpr int expected[] = {0, 3, 1, 2, 3000};
+    const int flags[][2] = {
+        {SQLITE_DBCONFIG_DEFENSIVE, 1}, {SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0},
+        {SQLITE_DBCONFIG_ENABLE_TRIGGER, 0}, {SQLITE_DBCONFIG_ENABLE_VIEW, 0},
+        {SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0}
+    };
+    for (const auto& flag : flags) {
+        enabled = -1;
+        if (sqlite3_db_config(database, flag[0], -1, &enabled) != SQLITE_OK
+            || enabled != flag[1]) return false;
+    }
+    if (sqlite3_limit(database, SQLITE_LIMIT_ATTACHED, -1) != 0) return false;
+    constexpr int limits[][2] = {{SQLITE_LIMIT_LENGTH, 16384}, {SQLITE_LIMIT_SQL_LENGTH, 8192},
+        {SQLITE_LIMIT_COLUMN, 32}, {SQLITE_LIMIT_EXPR_DEPTH, 64}, {SQLITE_LIMIT_VARIABLE_NUMBER, 32},
+        {SQLITE_LIMIT_COMPOUND_SELECT, 8}, {SQLITE_LIMIT_FUNCTION_ARG, 16}};
+    for (const auto& limit : limits)
+        if (sqlite3_limit(database, limit[0], -1) != limit[1]) return false;
     for (int index = 0; index < 5; ++index) {
         sqlite3_stmt* statement = nullptr;
         bool valid = __real_sqlite3_prepare_v2(database, queries[index], -1, &statement, nullptr) == SQLITE_OK;
@@ -221,7 +244,8 @@ extern "C" int __wrap_sqlite3_prepare_v2(sqlite3* database, const char* sql, int
     sqlite3_stmt** statement, const char** tail)
 {
     observeDestination(database);
-    const bool failure = std::strcmp(sql, "SELECT count(*) FROM main.sqlite_schema;") == 0
+    const bool failure = activeProbe != nullptr && activeProbe->finished > 0
+        && std::strcmp(sql, "SELECT type,name,tbl_name,sql,rootpage FROM main.sqlite_schema ORDER BY type,name;") == 0
         && inject(Fault::Prepare);
     const bool badIntegrity = std::strcmp(sql, "PRAGMA main.integrity_check;") == 0
         && inject(Fault::IntegrityResult);
@@ -255,6 +279,27 @@ extern "C" int __wrap_sqlite3_step(sqlite3_stmt* statement)
     return __real_sqlite3_step(statement);
 }
 
+// The production destination profile forbids SQL transactions. For the
+// existing real backup_init failure test only, retain the installed callback
+// and temporarily bypass it to create the deliberately invalid state.
+using SnapshotAuthorizer = int (*)(void*, int, const char*, const char*, const char*, const char*);
+namespace {
+thread_local sqlite3* lastPolicyDatabase = nullptr;
+thread_local SnapshotAuthorizer lastPolicy = nullptr;
+thread_local void* lastPolicyContext = nullptr;
+}
+extern "C" int __real_sqlite3_set_authorizer(sqlite3*, SnapshotAuthorizer, void*);
+extern "C" int __wrap_sqlite3_set_authorizer(sqlite3* database, SnapshotAuthorizer callback, void* context)
+{
+    const int result = __real_sqlite3_set_authorizer(database, callback, context);
+    if (result == SQLITE_OK) {
+        lastPolicyDatabase = database;
+        lastPolicy = callback;
+        lastPolicyContext = context;
+    }
+    return result;
+}
+
 extern "C" sqlite3_backup* __real_sqlite3_backup_init(sqlite3*, const char*, sqlite3*, const char*);
 extern "C" sqlite3_backup* __wrap_sqlite3_backup_init(sqlite3* destination, const char* name,
     sqlite3* source, const char* sourceName)
@@ -263,8 +308,19 @@ extern "C" sqlite3_backup* __wrap_sqlite3_backup_init(sqlite3* destination, cons
         activeProbe->policyVerified = policyMatches(source) && policyMatches(destination);
         activeProbe->destination = destination;
         if (inject(Fault::Init)) {
-            // A real backup_init failure: destination transactions are forbidden.
-            __real_sqlite3_exec(destination, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+            // Force a real SQLite backup_init failure, not an authorizer error.
+            EXPECT_EQ(lastPolicyDatabase, destination);
+            EXPECT_NE(lastPolicy, nullptr);
+            if (lastPolicyDatabase == destination && lastPolicy != nullptr
+                && __real_sqlite3_set_authorizer(destination, nullptr, nullptr) == SQLITE_OK) {
+                const int begin = __real_sqlite3_exec(destination, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
+                const int restored = __real_sqlite3_set_authorizer(destination, lastPolicy, lastPolicyContext);
+                EXPECT_EQ(begin, SQLITE_OK);
+                EXPECT_EQ(restored, SQLITE_OK);
+                EXPECT_EQ(sqlite3_get_autocommit(destination), 0);
+            } else {
+                ADD_FAILURE() << "Cannot inject a real destination transaction";
+            }
         }
     }
     auto* backup = __real_sqlite3_backup_init(destination, name, source, sourceName);
@@ -335,7 +391,9 @@ extern "C" int __real_fstatfs(int, struct statfs*);
 extern "C" int __wrap_fstatfs(int fd, struct statfs* status)
 {
     const int code = __real_fstatfs(fd, status);
-    if (code == 0 && inject(Fault::UnsupportedFilesystem)) status->f_type = 0x6969; // NFS
+    if (code == 0 && activeProbe && activeProbe->filesystemOverride)
+        status->f_type = activeProbe->filesystemOverride;
+    if (code == 0 && inject(Fault::UnsupportedFilesystem)) status->f_type = NFS_SUPER_MAGIC;
     return code;
 }
 extern "C" int __real_fsync(int);
@@ -359,6 +417,7 @@ extern "C" int __wrap_fsync(int fd)
 extern "C" int __real_linkat(int, const char*, int, const char*, int);
 extern "C" int __wrap_linkat(int from, const char* oldName, int to, const char* newName, int flags)
 {
+    if (activeProbe) ++activeProbe->linkCalls;
     if (inject(Fault::Link)) {
         errno = EOPNOTSUPP;
         diagnosticMayThrow();
@@ -375,6 +434,31 @@ extern "C" int __wrap_linkat(int from, const char* oldName, int to, const char* 
     }
     const int code = __real_linkat(from, oldName, to, newName, flags);
     if (activeProbe != nullptr && code == 0) activeProbe->linked = true;
+    return code;
+}
+extern "C" int __real_renameat2(int, const char*, int, const char*, unsigned int);
+extern "C" int __wrap_renameat2(int from, const char* oldName, int to,
+    const char* newName, unsigned int flags)
+{
+    if (activeProbe) {
+        ++activeProbe->renameCalls;
+        EXPECT_EQ(flags, static_cast<unsigned int>(RENAME_NOREPLACE));
+    }
+    if (inject(Fault::RenameUnsupported)) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    if (inject(Fault::RenameRace)) {
+        const int fd = ::openat(to, newName, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        EXPECT_GE(fd, 0);
+        if (fd >= 0) {
+            constexpr char marker[] = "external-test-file";
+            EXPECT_TRUE(passwall::test_io::writeAll(fd, marker, sizeof(marker) - 1));
+            EXPECT_EQ(::close(fd), 0);
+        }
+    }
+    const int code = __real_renameat2(from, oldName, to, newName, flags);
+    if (activeProbe && code == 0) activeProbe->linked = true;
     return code;
 }
 extern "C" int __real_unlinkat(int, const char*, int);
@@ -415,15 +499,23 @@ protected:
         SecureBuffer key(0);
         std::string error;
         const auto path = suite->filePath("template.pwdb").toStdString();
-        ASSERT_TRUE(VaultLifecycleService::createVault(path, "fictitious-snapshot-master", key, error));
-        for (int index = 0; index < 3; ++index) {
+        passwall::services::VaultFileIdentity identity;
+        ASSERT_TRUE(VaultLifecycleService::createVault(path, "fictitious-snapshot-master", key, error, &identity));
+        // About 144 KiB of encrypted content with individually valid V1 entries.
+        // Still requires multiple 16-page backup steps for contention tests.
+        for (int index = 0; index < 12; ++index) {
             Credential entry;
             entry.title = "Fictitious snapshot entry " + std::to_string(index);
             entry.url = "https://snapshot.example.test";
             entry.username = "fictitious-user";
             entry.password = "fictitious-password";
-            entry.notes.assign(48 * 1024, static_cast<char>('a' + index));
-            ASSERT_TRUE(CredentialService::add(path, key, entry, error));
+            std::string notes, suffix; // Fictitious fixture bytes, not real secrets.
+            for (int i = 0; i < 1024; ++i) notes += "\xF0\x9F\x94\x91";
+            for (int i = 0; i < 2000; ++i) suffix += "\xF0\x9F\x94\x91";
+            entry.notes = notes;
+            entry.url += suffix;
+            ASSERT_TRUE(CredentialService::add(path, key, entry, error,
+            passwall::services::BackupTriggerMode::Generational, &identity));
             entries.push_back(std::move(entry));
         }
         // No decrypted key remains available to the snapshot calls below.
@@ -594,6 +686,40 @@ TEST_F(VaultSnapshotServiceTest, RestorePrevalidationAcceptsOnlyStructurallyVali
     EXPECT_FALSE(VaultSnapshotService::prevalidateVaultSource(corrupted.toStdString(), error));
 }
 
+TEST_F(VaultSnapshotServiceTest, R03StructuralChecksRecognizeEmptyAndPopulatedVaults)
+{
+    // Exercise the real read-only policy in both the exhaustive and the
+    // lightweight publication/rotation paths, including the optional content
+    // inspection that the original snapshot tests did not request.
+    std::string error;
+    for (const bool populated : {true, false}) {
+        SCOPED_TRACE(populated);
+        if (!populated) execute(source, "DELETE FROM entries;");
+        const auto before = fileBytes(source);
+        passwall::services::SnapshotSourceIdentity fullIdentity{}, lightIdentity{};
+        passwall::services::SnapshotVaultContents full{}, light{};
+        ASSERT_TRUE(VaultSnapshotService::prevalidateVaultSource(source, error,
+            &fullIdentity, &full)) << error;
+        ASSERT_TRUE(VaultSnapshotService::prevalidateVaultSourceLightweight(source, error,
+            &lightIdentity, &light)) << error;
+        EXPECT_EQ(fullIdentity.device, lightIdentity.device);
+        EXPECT_EQ(fullIdentity.inode, lightIdentity.inode);
+        EXPECT_EQ(full.vaultId, light.vaultId);
+        EXPECT_EQ(full.hasEntries, populated);
+        EXPECT_EQ(light.hasEntries, populated);
+        EXPECT_EQ(fileBytes(source), before);
+        const auto copy = directory.filePath(populated ? "populated.pwdb" : "empty.pwdb").toStdString();
+        SnapshotResult publication;
+        ASSERT_TRUE(VaultSnapshotService::createSnapshot(source, copy, publication)) << publication.diagnostic;
+        EXPECT_EQ(publication.publication, SnapshotPublication::Published);
+        passwall::services::SnapshotVaultContents copied{};
+        ASSERT_TRUE(VaultSnapshotService::prevalidateVaultSource(copy, error, nullptr, &copied)) << error;
+        EXPECT_EQ(copied.vaultId, full.vaultId);
+        EXPECT_EQ(copied.hasEntries, populated);
+        EXPECT_EQ(fileBytes(source), before);
+    }
+}
+
 TEST_F(VaultSnapshotServiceTest, RestorePrevalidationRefusesMissingUnreadableAndNonRegularSources)
 {
     std::string error;
@@ -687,6 +813,77 @@ TEST_F(VaultSnapshotServiceTest, SourceMissingOrNonRegularIsNotCreatedOrRead)
     EXPECT_FALSE(snapshot()); // O_NONBLOCK ensures a FIFO cannot hang the engine.
     EXPECT_EQ(result.publication, SnapshotPublication::NotPublished);
     expectNoTemporary();
+}
+
+// The filesystem type is injected; the SQLite copy and rename syscall run
+// against the actual private test filesystem. Real USB mounts are a separate test.
+TEST_F(VaultSnapshotServiceTest, FatAndExfatSelectNativeRenameWithoutReplacement)
+{
+    using passwall::services::SnapshotDestinationUse;
+    using passwall::services::SnapshotDirectoryIdentity;
+    for (long type : {static_cast<long>(MSDOS_SUPER_MAGIC), static_cast<long>(EXFAT_SUPER_MAGIC)}) {
+        SCOPED_TRACE(type);
+        probe = Probe{};
+        probe.filesystemOverride = type;
+        destination = directory.filePath(QStringLiteral("usb-%1.pwdb").arg(static_cast<qlonglong>(type))).toStdString();
+        {
+            Scope scope(probe);
+            SnapshotDirectoryIdentity identity;
+            std::string error;
+            EXPECT_TRUE(VaultSnapshotService::inspectDestinationDirectory(
+                directory.path().toStdString(), identity, error)) << error;
+            EXPECT_FALSE(VaultSnapshotService::inspectDestinationDirectory(
+                directory.path().toStdString(), identity, error, SnapshotDestinationUse::Replacement));
+        }
+        ASSERT_TRUE(snapshot()) << result.diagnostic;
+        EXPECT_EQ(result.publication, SnapshotPublication::Published);
+        EXPECT_EQ(probe.renameCalls, 1);
+        EXPECT_EQ(probe.linkCalls, 0);
+        EXPECT_EQ(encryptedRecords(destination), encryptedRecords(source));
+        expectReleased();
+        expectNoTemporary();
+        expectValidCopy();
+    }
+}
+
+TEST_F(VaultSnapshotServiceTest, FatRenameCollisionAndUnsupportedPrimitiveNeverOverwrite)
+{
+    for (auto fault : {Fault::RenameRace, Fault::RenameUnsupported}) {
+        SCOPED_TRACE(static_cast<int>(fault));
+        probe = Probe{};
+        probe.filesystemOverride = MSDOS_SUPER_MAGIC;
+        probe.fault = fault;
+        destination = directory.filePath(QStringLiteral("rename-failure-%1.pwdb")
+            .arg(static_cast<int>(fault))).toStdString();
+        const auto before = fileBytes(source);
+        EXPECT_FALSE(snapshot());
+        EXPECT_TRUE(probe.injected);
+        EXPECT_EQ(result.publication, SnapshotPublication::NotPublished);
+        EXPECT_EQ(probe.renameCalls, 1);
+        EXPECT_EQ(probe.linkCalls, 0);
+        if (fault == Fault::RenameRace)
+            EXPECT_EQ(fileBytes(destination), QByteArray("external-test-file"));
+        else
+            EXPECT_FALSE(QFile::exists(QString::fromStdString(destination)));
+        EXPECT_EQ(fileBytes(source), before);
+        expectReleased();
+        expectNoTemporary();
+    }
+}
+
+TEST_F(VaultSnapshotServiceTest, ExfatRenameWithFailedDirectorySyncIsNotConfirmed)
+{
+    probe.filesystemOverride = EXFAT_SUPER_MAGIC;
+    probe.fault = Fault::DirectorySyncAfter;
+    EXPECT_FALSE(snapshot());
+    EXPECT_TRUE(probe.injected);
+    EXPECT_EQ(probe.renameCalls, 1);
+    EXPECT_EQ(probe.linkCalls, 0);
+    EXPECT_EQ(result.publication, SnapshotPublication::PublishedDurabilityUnconfirmed);
+    EXPECT_TRUE(QFile::exists(QString::fromStdString(destination)));
+    expectReleased();
+    expectNoTemporary();
+    expectValidCopy();
 }
 
 TEST_F(VaultSnapshotServiceTest, DestinationCreatedAtPublicationIsNeverOverwritten)
@@ -872,10 +1069,9 @@ TEST_F(VaultSnapshotServiceTest, ConcurrentReaderAndCommittedWriterProduceOneCoh
     // Structural checks deliberately do NOT claim AEAD authentication.
     SecureBuffer key(0);
     std::string error;
-    ASSERT_TRUE(VaultLifecycleService::unlockVault(destination, "fictitious-snapshot-master", key, error));
-    Credential rejected;
-    EXPECT_FALSE(CredentialService::get(destination, key, entries.front().id, rejected, error));
-    wipe(rejected);
+    EXPECT_FALSE(VaultLifecycleService::unlockVault(destination, "fictitious-snapshot-master", key, error));
+    EXPECT_TRUE(key.empty());
+    EXPECT_NE(error.find("authentifier"), std::string::npos) << error;
 }
 
 TEST_F(VaultSnapshotServiceTest, UncommittedWriterIsExcludedAndExclusiveContentionRecovers)
@@ -908,6 +1104,28 @@ TEST_F(VaultSnapshotServiceTest, UncommittedWriterIsExcludedAndExclusiveContenti
     expectValidCopy();
 }
 
+TEST_F(VaultSnapshotServiceTest, ManagedSourceWithCompanionIsRefusedBeforeAnySqliteOpen)
+{
+    const auto managed = directory.filePath(QString(32, QLatin1Char('a')) + '/' + QString(64, QLatin1Char('b')));
+    ASSERT_TRUE(QDir().mkpath(managed));
+    const auto backup = managed + "/generation_1.pwdb";
+    ASSERT_TRUE(QFile::copy(QString::fromStdString(source), backup));
+    source = backup.toStdString();
+    const auto before = fileBytes(source);
+    QFile journal(backup + "-journal");
+    ASSERT_TRUE(journal.open(QIODevice::WriteOnly));
+    ASSERT_EQ(journal.write("fictitious-companion"), 20);
+    journal.close();
+    EXPECT_FALSE(snapshot());
+    EXPECT_EQ(result.publication, SnapshotPublication::NotPublished);
+    EXPECT_EQ(probe.opened, 0);
+    EXPECT_FALSE(QFile::exists(QString::fromStdString(destination)));
+    EXPECT_EQ(fileBytes(source), before);
+    ASSERT_TRUE(journal.open(QIODevice::ReadOnly));
+    EXPECT_EQ(journal.readAll(), "fictitious-companion");
+    expectNoTemporary();
+}
+
 TEST_F(VaultSnapshotServiceTest, WalRefusalDoesNotCheckpointOrConvertMainAndWal)
 {
     {
@@ -936,11 +1154,18 @@ TEST_F(VaultSnapshotServiceTest, InvalidSchemaMetadataAndEntryFormatNeverPublish
         "CREATE TABLE unexpected(value TEXT);",
         "CREATE VIEW unexpected AS SELECT * FROM entries;",
         "CREATE TRIGGER unexpected AFTER DELETE ON entries BEGIN SELECT 1; END;",
+        "CREATE INDEX unexpected ON entries(entry_version);",
+        "DROP TABLE entries; CREATE TABLE entries (entry_id BLOB PRIMARY KEY CHECK (length(entry_id)=16),"
+            "entry_version INTEGER NOT NULL CHECK (entry_version>0), nonce BLOB NOT NULL CHECK (length(nonce)=24),"
+            "ciphertext BLOB NOT NULL CHECK (length(ciphertext)>=1));",
         "UPDATE vault_metadata SET format_version=2;",
         "UPDATE vault_metadata SET argon2_memory=1;",
         "DELETE FROM vault_metadata;",
         "UPDATE entries SET entry_version=2;",
-        "UPDATE entries SET entry_id=NULL;"}) {
+        "UPDATE entries SET entry_id=NULL;",
+        "UPDATE entries SET ciphertext=zeroblob(42);",
+        "UPDATE entries SET ciphertext=zeroblob(14577);",
+        "UPDATE entries SET ciphertext=zeroblob(32768);"}) {
         const auto path = directory.filePath("invalid-" + QString::number(index++)).toStdString();
         ASSERT_TRUE(QFile::copy(suite->filePath("template.pwdb"), QString::fromStdString(path)));
         source = path;
@@ -948,6 +1173,7 @@ TEST_F(VaultSnapshotServiceTest, InvalidSchemaMetadataAndEntryFormatNeverPublish
         const auto before = fileBytes(source);
         probe = Probe{};
         EXPECT_FALSE(snapshot());
+        if (index <= 5) EXPECT_EQ(probe.initialized, 0); // strict source schema before copy
         EXPECT_EQ(result.publication, SnapshotPublication::NotPublished);
         EXPECT_FALSE(QFile::exists(QString::fromStdString(destination)));
         EXPECT_TRUE(fileBytes(source) == before);
@@ -997,5 +1223,54 @@ TEST_F(VaultSnapshotServiceTest, ReplacedSourceCannotBePublishedUnderItsPrevious
     EXPECT_FALSE(QFile::exists(QString::fromStdString(destination)));
     expectReleased();
     expectNoTemporary();
+}
+TEST_F(VaultSnapshotServiceTest, R032SourcePermissionsAndDestinationCompanions)
+{
+    ASSERT_EQ(::chmod(source.c_str(), 0644), 0);
+    EXPECT_FALSE(snapshot());
+    EXPECT_EQ(probe.opened, 0);
+    ASSERT_EQ(::chmod(source.c_str(), 0400), 0);
+    const auto companion = destination + "-journal";
+    QFile sentinel(QString::fromStdString(companion));
+    ASSERT_TRUE(sentinel.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+    ASSERT_EQ(sentinel.write("sentinel"), 8);
+    sentinel.close();
+    probe = Probe{};
+    EXPECT_FALSE(snapshot());
+    EXPECT_FALSE(QFile::exists(QString::fromStdString(destination)));
+    ASSERT_TRUE(sentinel.open(QIODevice::ReadOnly));
+    EXPECT_EQ(sentinel.readAll(), "sentinel");
+    sentinel.close();
+    ASSERT_EQ(::unlink(companion.c_str()), 0);
+    probe = Probe{};
+    ASSERT_TRUE(snapshot()) << result.diagnostic;
+    ASSERT_EQ(::chmod(source.c_str(), 0600), 0);
+    expectValidCopy();
+    expectReleased();
+    expectNoTemporary();
+}
+
+TEST_F(VaultSnapshotServiceTest, R032SubstitutedStagingFileIsPreservedWithoutPublication)
+{
+    std::string temporary;
+    {
+        Scope scope(probe);
+        EXPECT_FALSE(VaultSnapshotService::createSnapshot(source, destination, result, {},
+            {[](void* context, const std::string& path, std::string&) {
+                *static_cast<std::string*>(context) = path;
+                if (::rename(path.c_str(), (path + ".displaced").c_str()) != 0) return false;
+                QFile replacement(QString::fromStdString(path));
+                return replacement.open(QIODevice::WriteOnly | QIODevice::NewOnly)
+                    && replacement.write("sentinel") == 8;
+            }, &temporary}));
+    }
+    ASSERT_FALSE(temporary.empty());
+    EXPECT_EQ(result.publication, SnapshotPublication::NotPublished);
+    EXPECT_FALSE(QFile::exists(QString::fromStdString(destination)));
+    QFile replacement(QString::fromStdString(temporary));
+    ASSERT_TRUE(replacement.open(QIODevice::ReadOnly));
+    EXPECT_EQ(replacement.readAll(), "sentinel");
+    EXPECT_TRUE(QFile::exists(QString::fromStdString(temporary + ".displaced")));
+    expectReleased();
 }
 } // namespace

@@ -4,6 +4,8 @@
 #include <QDialogButtonBox>
 #include <QFont>
 #include <QLabel>
+#include <QMessageBox>
+#include <QScopeGuard>
 #include <QPushButton>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -126,7 +128,9 @@ void GenerationalBackupStatusController::setAuthenticatedVault(
     if (!trackedVault_ || *trackedVault_ != vault)
         resetForDifferentVault();
     trackedVault_ = vault;
+    ++presentationSession_;
     authenticatedSessionCurrent_ = true;
+    refreshCoverageGap();
     if (coordinator_) {
         const auto state = coordinator_->generationalBackupSuspension(vault.path);
         if (state.suspended)
@@ -140,6 +144,7 @@ void GenerationalBackupStatusController::setAuthenticatedVault(
 
 void GenerationalBackupStatusController::invalidateAuthenticatedSession() noexcept
 {
+    ++presentationSession_;
     authenticatedSessionCurrent_ = false;
     updateDialog();
     publishPresentation();
@@ -205,7 +210,7 @@ void GenerationalBackupStatusController::open()
 
 bool GenerationalBackupStatusController::retryAvailable() const noexcept
 {
-    return authenticatedSessionCurrent_ && coordinator_
+    return authenticatedSessionCurrent_ && coordinator_ && !recoveryConfirmationOpen_
         && suspensionMatchesCurrentVault() && suspension_->suspended
         && !suspension_->resumeRequested && !suspension_->workerAlive
         && (suspension_->reason
@@ -317,16 +322,23 @@ void GenerationalBackupStatusController::consumeBackupResult(
         && result.publication->sessionGeneration == result.sessionGeneration
         && result.publication->vaultPath == result.vaultPath
         && !result.publication->destination.isEmpty()
-        && result.publication->evidence.permitsDeletion()
+        && result.publication->evidence.permitsPublication()
         && result.confirmedPublicationResult->receipt
-        && result.confirmedPublicationResult->receipt->permitsDeletion()
+        && result.confirmedPublicationResult->receipt->permitsPublication()
         && *result.confirmedPublicationResult->receipt
             == result.publication->evidence
         && result.confirmedPublicationResult->publishedPath
-            == result.publication->destination;
+            == result.publication->destination
+        && (!coordinator_ || !coordinator_->requiresV2Publication()
+            || (result.coveredV2Generation && result.publication->coveredV2Generation
+                && result.publication->v2Proof
+                && *result.coveredV2Generation == *result.publication->coveredV2Generation
+                && *result.coveredV2Generation == result.publication->v2Proof->coveredGeneration
+                && result.publication->v2Proof->token == result.requestId));
     ObservedRequest observed = *accepted;
     acceptedRequests_.erase(accepted);
     terminalBackupResultObserved_ = true;
+    refreshCoverageGap();
     if (confirmedPublication) {
         observed.publishedPath = result.publication->destination;
         publishedRequests_.insert(result.requestId, std::move(observed));
@@ -385,6 +397,7 @@ void GenerationalBackupStatusController::consumeSuspension(
         || state.device != trackedVault_->device
         || state.inode != trackedVault_->inode)
         return;
+    refreshCoverageGap();
     if (!state.suspended) {
         suspension_.reset();
     } else {
@@ -494,15 +507,51 @@ void GenerationalBackupStatusController::requestRetry()
         publishPresentation();
         return;
     }
+    // A rupture is not an ordinary retry. Consent explicitly acknowledges
+    // that previous coverage cannot be proved. The nested dialog must not
+    // transfer this choice to a later session, path or suspension.
+    const bool continuityRecovery = current.requiresContinuityRecovery;
+    if (continuityRecovery) {
+        const auto expectedVault = *trackedVault_;
+        const auto expectedSession = presentationSession_;
+        const QPointer<GenerationalBackupStatusController> owner(this);
+        recoveryConfirmationOpen_ = true;
+        const auto reset = qScopeGuard([owner] {
+            if (owner) { owner->recoveryConfirmationOpen_ = false; owner->updateDialog(); }
+        });
+        QPointer<QMessageBox> confirm = new QMessageBox(QMessageBox::Warning,
+            tr("Nouvelle référence de sauvegarde"),
+            tr("La couverture des anciens commits ne peut pas être démontrée. "
+               "Après réauthentification, une nouvelle sauvegarde de l’état courant peut être créée. "
+               "Elle ne confirmera pas la couverture antérieure. Voulez-vous établir cette nouvelle référence ?"),
+            QMessageBox::Yes | QMessageBox::No, qobject_cast<QWidget*>(parent()));
+        confirm->setObjectName(QStringLiteral("v2BackupRecoveryConfirmation"));
+        confirm->setTextFormat(Qt::PlainText);
+        confirm->setDefaultButton(QMessageBox::No);
+        confirm->setEscapeButton(QMessageBox::No);
+        updateDialog();
+        const int choice = confirm->exec();
+        delete confirm.data();
+        if (!owner || choice != QMessageBox::Yes || !coordinator_
+            || !authenticatedSessionCurrent_ || presentationSession_ != expectedSession
+            || !trackedVault_ || *trackedVault_ != expectedVault
+            || coordinator_->generationalBackupSuspension(expectedVault.path) != current)
+            return;
+    }
     QString diagnostic;
-    if (!coordinator_->resumeGenerationalBackup(trackedVault_->path,
-            diagnostic)) {
+    const bool requested = continuityRecovery
+        ? coordinator_->resumeV2AfterContinuityLoss(trackedVault_->path, diagnostic)
+        : coordinator_->resumeGenerationalBackup(trackedVault_->path, diagnostic);
+    refreshCoverageGap();
+    if (!requested) {
         backupStatus_ = tr("Reprise de sauvegarde refusée.");
         backupDetail_ = diagnosticOr(std::move(diagnostic),
             tr("La suspension n'est plus admissible à une reprise."));
         backupAttentionRequired_ = true;
     } else {
-        backupStatus_ = tr("Reprise explicitement demandée ; nouvelle admission en attente.");
+        backupStatus_ = continuityRecovery
+            ? tr("Nouvelle référence demandée ; couverture antérieure indéterminée.")
+            : tr("Reprise explicitement demandée ; nouvelle admission en attente.");
         backupDetail_.clear();
         backupAttentionRequired_ = false;
     }
@@ -513,6 +562,7 @@ void GenerationalBackupStatusController::requestRetry()
 void GenerationalBackupStatusController::resetForDifferentVault()
 {
     suspension_.reset();
+    coverageGap_.reset();
     acceptedRequests_.clear();
     publishedRequests_.clear();
     deferredRotationResults_.clear();
@@ -525,6 +575,22 @@ void GenerationalBackupStatusController::resetForDifferentVault()
     rotationDetail_.clear();
     backupAttentionRequired_ = false;
     rotationAttentionRequired_ = false;
+}
+
+void GenerationalBackupStatusController::refreshCoverageGap()
+{
+    if (coordinator_ && trackedVault_ && coordinator_->requiresV2Publication())
+        coverageGap_ = coordinator_->v2CoverageGap(*trackedVault_);
+    else
+        coverageGap_.reset();
+}
+
+QString GenerationalBackupStatusController::coverageGapDetail() const
+{
+    if (!coverageGap_) return {};
+    return coverageGap_->baselinePublished
+        ? tr("La nouvelle référence est publiée, mais la couverture des anciens commits reste indéterminée.")
+        : tr("La couverture des anciens commits reste indéterminée ; la nouvelle référence n'est pas encore confirmée.");
 }
 
 void GenerationalBackupStatusController::updateDialog()
@@ -543,6 +609,10 @@ void GenerationalBackupStatusController::updateDialog()
             presentedBackupDetail += QStringLiteral("\n")
                 + lastBackupResultDetail_;
     }
+    if (coverageGap_) {
+        if (!presentedBackupDetail.isEmpty()) presentedBackupDetail += QStringLiteral("\n\n");
+        presentedBackupDetail += coverageGapDetail();
+    }
     dialog_->findChild<QLabel*>(
         QStringLiteral("generationalBackupDetailLabel"))->setText(
             presentedBackupDetail);
@@ -559,18 +629,20 @@ void GenerationalBackupStatusController::updateDialog()
         QStringLiteral("generationalBackupManualButton"))->setEnabled(
             authenticatedSessionCurrent_ && coordinator_ && trackedVault_
             && !suspensionMatchesCurrentVault());
-    dialog_->findChild<QPushButton*>(
-        QStringLiteral("generationalBackupRetryButton"))->setEnabled(
-            retryAvailable());
+    auto* retry = dialog_->findChild<QPushButton*>(QStringLiteral("generationalBackupRetryButton"));
+    retry->setText(suspensionMatchesCurrentVault() && suspension_->requiresContinuityRecovery
+        ? tr("Établir une nouvelle référence…") : tr("Réessayer la sauvegarde"));
+    retry->setEnabled(retryAvailable());
 }
 
 void GenerationalBackupStatusController::publishPresentation()
 {
     QString summary = backupStatus_;
     if (summary.isEmpty()) summary = tr("État des sauvegardes disponible.");
+    if (coverageGap_) summary += QStringLiteral("\n") + coverageGapDetail();
     emit presentationChanged(std::move(summary),
         backupAttentionRequired_ || rotationAttentionRequired_
-            || configurationAttentionRequired_);
+            || configurationAttentionRequired_ || coverageGap_.has_value());
 }
 
 } // namespace passwall::gui

@@ -1,7 +1,10 @@
+#include "services/managed_backup_zone.hpp"
 #include "gui/main_window.hpp"
+#include "native/native_bridge_server.hpp"
 #include "generational_backup_status_controller.hpp"
 #include "gui/vault_export_dialog.hpp"
 #include "services/backup_job.hpp"
+#include "services/vault_snapshot_service.hpp"
 #include "services/automatic_backup_coordinator.hpp"
 #include "services/generational_backup_rotation_controller.hpp"
 #include "ui_main_window.h"
@@ -11,9 +14,12 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QMenuBar>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QStatusBar>
+#include <QThread>
+#include <filesystem>
 
 namespace passwall::gui {
 namespace {
@@ -33,25 +39,16 @@ bool MainWindow::hasOpenCredentialEditor() const
 }
 void MainWindow::updateExportAction()
 {
-    if (automaticBackup_) automaticBackup_->setPaused(exportInProgress_ || exportCloseRequested_
-        || externalLockBlocksAccess()
-        || vaultLockInProgress_ || externalLockReplyInProgress_ || !externalLockRequests_.empty()
-        || !lifecycleProtectionAvailable_ || hasOpenCredentialEditor());
     // Presentation only: do not poll/invalidate lifecycle protection while
     // updating a widget. Every real export boundary validates it explicitly.
-    const bool automaticOperationCompatible = !automaticBackup_
-        || automaticBackup_->admitUserOperation(
+    const bool automaticOperationCompatible = automaticBackup_
+        && automaticBackup_->admitUserOperation(
             services::BackupUserOperation::ManualExport, vaultPath_).compatible;
-    const bool historicalAutomaticWorker = automaticBackup_
-        && automaticBackup_->triggerMode()
-            == services::BackupTriggerMode::Historical
-        && automaticBackup_->isActive();
     ui_->exportVaultButton->setEnabled(!exportInProgress_ && !exportCloseRequested_
-        && !historicalAutomaticWorker
         && automaticOperationCompatible
         && !hasOpenCredentialEditor() && lifecycleProtectionAvailable_
         && !externalLockBlocksAccess() && !vaultLockInProgress_
-        && !vaultPath_.isEmpty() && !dataKey_.empty() && sessionGeneration_ != 0);
+        && !vaultPath_.isEmpty() && businessSessionUnlocked() && sessionGeneration_ != 0);
 }
 bool MainWindow::exportAuthorizationCurrent(native::VaultLease lease, const QString& source)
 {
@@ -60,13 +57,6 @@ bool MainWindow::exportAuthorizationCurrent(native::VaultLease lease, const QStr
 }
 void MainWindow::exportVault()
 {
-    if (automaticBackup_
-        && automaticBackup_->triggerMode()
-            == services::BackupTriggerMode::Historical
-        && automaticBackup_->isActive()) {
-        statusBar()->showMessage(tr("Une sauvegarde automatique est déjà en cours."));
-        return;
-    }
     if (exportInProgress_ || exportCloseRequested_ || !ensureLifecycleProtection()) return;
     if (hasOpenCredentialEditor()) {
         statusBar()->showMessage(tr("Terminez ou annulez l'édition en cours avant d'exporter le coffre."));
@@ -94,9 +84,11 @@ void MainWindow::exportVault()
         }
     });
     updateExportAction();
+    const bool workingCopy = services::isManagedBackupZone(source);
+    const QString actionTitle = workingCopy ? tr("Créer une copie de travail") : tr("Exporter le coffre");
     QString destination;
     {
-        QFileDialog selection(this, tr("Exporter le coffre"), QFileInfo(source).absolutePath(),
+        QFileDialog selection(this, actionTitle, QFileInfo(source).absolutePath(),
             tr("Coffres PassWall (*.pwdb);;Tous les fichiers (*)"));
         selection.setObjectName(QStringLiteral("vaultExportDestinationDialog"));
         selection.setAcceptMode(QFileDialog::AcceptSave);
@@ -112,15 +104,23 @@ void MainWindow::exportVault()
         destination = files.front();
     }
     if (!guarded || destination.isEmpty() || !exportAuthorizationCurrent(lease, source)) return;
+    std::string destinationError;
+    if (!services::checkIndependentVaultDestination(destination.toStdString(), destinationError)) {
+        statusBar()->showMessage(QString::fromStdString(destinationError));
+        return;
+    }
     {
-        QMessageBox confirmation(QMessageBox::Question, tr("Exporter le coffre"),
-            tr("Pour protéger vos données, PassWall va verrouiller votre coffre avant de créer la sauvegarde. "
-               "Vous devrez le déverrouiller à nouveau pour accéder à vos identifiants."),
+        QMessageBox confirmation(QMessageBox::Question, actionTitle,
+            workingCopy ? tr("PassWall va verrouiller la sauvegarde consultée avant de créer une copie de travail. "
+                "La copie ne sera pas ouverte automatiquement et la sauvegarde source sera conservée.")
+                : tr("Pour protéger vos données, PassWall va verrouiller votre coffre avant de créer la sauvegarde. "
+                     "Vous devrez le déverrouiller à nouveau pour accéder à vos identifiants."),
             QMessageBox::NoButton, this);
         confirmation.setObjectName(QStringLiteral("vaultExportConfirmationDialog"));
         confirmation.setTextFormat(Qt::PlainText);
         auto* cancel = confirmation.addButton(tr("Annuler"), QMessageBox::RejectRole);
-        auto* save = confirmation.addButton(tr("Verrouiller et sauvegarder"), QMessageBox::AcceptRole);
+        auto* save = confirmation.addButton(workingCopy ? tr("Verrouiller et copier")
+            : tr("Verrouiller et sauvegarder"), QMessageBox::AcceptRole);
         save->setObjectName(QStringLiteral("vaultExportConfirmButton"));
         confirmation.setDefaultButton(cancel);
         confirmation.setEscapeButton(cancel);
@@ -130,14 +130,83 @@ void MainWindow::exportVault()
     // The dialogs may run nested Qt loops. Same path is insufficient: require
     // the original generation, current lifecycle protection and no editor.
     if (!exportAuthorizationCurrent(lease, source)) return;
+#ifdef PASSWALL_R5_LEGACY_GUI_FIXTURE
+    handedOff = true;
+    admitVaultExport(lease, source, destination, nullptr);
+#else
+    // Preserve the original spelling (including ambiguous components) for the
+    // strict directory policy. QFileInfo::absolutePath could normalize it.
+    if (!QDir::isAbsolutePath(destination)) return;
+    struct Preparation {
+        services::PreparedManualExportDestination result;
+        QString error;
+        bool ok = false;
+    };
+    try {
+        auto prepared = std::make_shared<Preparation>();
+        prepared->result.path = destination;
+        auto delivery = std::make_unique<QObject>();
+        auto task = std::unique_ptr<QThread>(QThread::create([prepared, destination] {
+            try {
+                std::string error;
+                const auto parent = std::filesystem::path(destination.toStdString()).parent_path();
+                prepared->ok = services::VaultSnapshotService::inspectDestinationDirectory(
+                    parent.string(), prepared->result.directory, error);
+                prepared->error = QString::fromStdString(error);
+            } catch (...) {
+                prepared->ok = false;
+                prepared->error = QStringLiteral("Préparation de la destination interrompue.");
+            }
+        }));
+        connect(task.get(), &QThread::finished, delivery.get(),
+            [guarded, prepared, lease, source, destination,
+             task = task.get(), delivery = delivery.get()] {
+                task->deleteLater(); delivery->deleteLater();
+                if (!guarded) return;
+                try {
+                    if (prepared->ok) {
+                        guarded->admitVaultExport(lease, source, destination, &prepared->result);
+                        return;
+                    }
+                    if (guarded->exportAuthorizationCurrent(lease, source))
+                        guarded->statusBar()->showMessage(prepared->error);
+                } catch (...) { /* No authorization survives a failed preparation. */ }
+                if (!guarded) return;
+                guarded->exportInProgress_ = false;
+                guarded->exportLockPending_ = false;
+                guarded->updateExportAction();
+            }, Qt::QueuedConnection);
+        handedOff = true;
+        (void)delivery.release();
+        task.release()->start();
+    } catch (...) {
+        statusBar()->showMessage(tr("Impossible de préparer la destination de l'export."));
+    }
+#endif
+}
+void MainWindow::admitVaultExport(native::VaultLease lease, const QString& source,
+    const QString& destination, const services::PreparedManualExportDestination* prepared)
+{
+    const QPointer<MainWindow> guarded(this);
+    bool handedOff = false;
+    const auto reset = qScopeGuard([guarded, &handedOff] {
+        if (guarded && !handedOff) {
+            guarded->exportInProgress_ = false;
+            guarded->exportLockPending_ = false;
+            guarded->updateExportAction();
+        }
+    });
+    if (!exportAuthorizationCurrent(lease, source) || businessOperationInProgress()) return;
     QString admissionError;
     std::shared_ptr<services::ManualBackupOperationAdmission> manualAdmission;
-    if (automaticBackup_
-        && automaticBackup_->triggerMode()
-            == services::BackupTriggerMode::Generational) {
+    if (!automaticBackup_ || automaticBackup_->triggerMode() != services::BackupTriggerMode::Generational) {
+        statusBar()->showMessage(tr("Coordinateur de sauvegarde indisponible."));
+        return;
+    }
+    {
         auto admission = automaticBackup_->acquireUserOperation(
             services::BackupUserOperation::ManualExport, source,
-            admissionError);
+            admissionError, prepared ? std::optional(*prepared) : std::nullopt);
         if (!admission.valid()) {
             statusBar()->showMessage(admissionError.isEmpty()
                 ? tr("Export différé : une sauvegarde automatique a pris la priorité.")
@@ -212,7 +281,8 @@ void MainWindow::startVaultExport(const QString& source, const QString& destinat
     });
     connect(job, &services::BackupJob::finished, this, [this, job, dialog = QPointer(dialog)](services::BackupResult result) {
         if (backupJob_ != job) return;
-        exportUncertain_ = result.outcome == services::BackupOutcome::Unknown;
+        exportUncertain_ = result.outcome == services::BackupOutcome::Unknown
+            || result.outcome == services::BackupOutcome::DurabilityUnconfirmed;
         if (!job->isActive()) {
             backupJob_.clear();
             job->deleteLater();
@@ -235,9 +305,8 @@ void MainWindow::startVaultExport(const QString& source, const QString& destinat
     // Its deferred child launch happens only after this callback returns.
     QString admittedStartError;
     const bool started = admission && admission->generational()
-        ? admission->startExport(*job, source, destination,
-            admittedStartError)
-        : job->start(source, destination);
+        && admission->startExport(*job, source, destination, admittedStartError);
+    if (!admission) admittedStartError = tr("Admission exclusive absente.");
     if (!started) {
         backupJob_.clear();
         job->deleteLater();
@@ -286,8 +355,8 @@ void MainWindow::handleGenerationalDrainTerminal()
         return;
     }
     // A direct drain signal may be emitted inside the first closeEvent(),
-    // before lockVault() has wiped the session and rejected old dialogs.
-    // Defer presentation until that cleanup stack has returned.
+    // before the first close has finished suspending access.
+    // Defer presentation until that stack has returned.
     QTimer::singleShot(0, this, [this] {
         if (!generationalCloseDrainRequested_ || !automaticBackup_)
             return;
@@ -325,8 +394,7 @@ void MainWindow::showGenerationalCloseFailureNotice()
         ? generationalBackupStatusController_->lastBackupResultDetail()
         : QString{};
     QString message = tr(
-        "Le coffre est verrouillé et ses secrets ont été effacés, mais la "
-        "sauvegarde requise pour la fermeture n'est pas confirmée.");
+        "La sauvegarde requise pour la fermeture n'est pas confirmée.");
     if (!drain.diagnostic.isEmpty())
         message += QStringLiteral("\n\n") + drain.diagnostic.left(2048);
     if (!resultStatus.isEmpty()) {
@@ -336,8 +404,9 @@ void MainWindow::showGenerationalCloseFailureNotice()
             message += QStringLiteral("\n") + resultDetail.left(2048);
     }
     message += tr(
-        "\n\nVous pouvez quitter, ou rester dans PassWall puis vous "
-        "réauthentifier avant de demander explicitement une nouvelle tentative.");
+        "\n\nVous pouvez quitter, ou rester dans PassWall pour corriger "
+        "le problème et demander explicitement une nouvelle tentative. "
+        "Si le coffre est verrouillé, déverrouillez-le d'abord.");
 
     auto* notice = new QMessageBox(QMessageBox::Warning,
         tr("Sauvegarde non confirmée"), message,
@@ -378,30 +447,80 @@ void MainWindow::continueAfterGenerationalCloseFailure()
         || generationalRotationController_->continueAfterShutdownDrain();
     if (!coordinatorContinued || !rotationContinued) {
         // Restore the close-drain intent if one side unexpectedly refused the
-        // transition. Remain locked and fail closed; no retry is inferred.
+        // transition. Fail closed; no retry is inferred.
+        lockVault();
         QString ignored;
         static_cast<void>(automaticBackup_->beginGenerationalShutdownDrain(
             ignored));
-        if (!generationalCloseDrainRequested_
-            && generationalRotationController_)
+        if (generationalRotationController_)
             generationalRotationController_->beginShutdownDrain();
         QTimer::singleShot(0, this,
             &MainWindow::showGenerationalCloseFailureNotice);
         return;
     }
+    // Never rearm inactivity or restore an authentication lost during the drain.
+    // Check the existing timer before permitting new accesses again.
+    if (!vaultPath_.isEmpty() && businessSessionUnlocked()
+        && (!inactivityTimer_.isActive() || inactivityTimer_.remainingTime() <= 0
+            || !ensureLifecycleProtection()))
+        lockVault();
     generationalCloseDrainRequested_ = false;
     generationalCloseFailureAccepted_ = false;
     exportCloseRequested_ = false;
     ui_->centralwidget->setEnabled(true);
+    menuBar()->setEnabled(true);
+    statusBar()->setEnabled(true);
+    if (acquireLease().unlocked && authenticatedBackupVault_
+        && generationalBackupStatusController_)
+        generationalBackupStatusController_->setAuthenticatedVault(
+            *authenticatedBackupVault_);
     updateSessionAccessUi();
 }
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    const bool firstClose = !exportCloseRequested_;
     exportCloseRequested_ = true; // Fail-closed while asynchronous close runs.
+    // Revoke old responses before any worker cancellation, UI event or drain
+    // signal. Retain the key and its original deadline if the drain needs it.
+    if (firstClose && (!vaultPath_.isEmpty() || businessSessionUnlocked())) {
+        static_cast<void>(advanceSessionGeneration());
+        native::NativeBridgeServer::invalidateCurrentSession(sessionGeneration_);
+    }
     // The independent restore supervisor outlives this facade/window. Closing
     // requests cancellation, never waits in a QProcess destructor or reports a
     // positive cleanup acknowledgement while an unconfirmed child holds secrets.
     if (restoreJob_) restoreJob_->cancel();
+    // Manual exports own a separate worker/reservation from the automatic
+    // drain. Settle or acknowledge them first, without cancelling a scheduled
+    // automatic generation. In particular, never accept a window close merely
+    // because the automatic coordinator has no work.
+    if (exportUncertain_ && exportDialog_) {
+        event->ignore();
+        ui_->centralwidget->setEnabled(false);
+        lockVault();
+        exportDialog_->show();
+        exportDialog_->raise();
+        return;
+    }
+    if (backupJob_ && exportUncertain_ && !exportDialog_) {
+        // Explicit acknowledgement already occurred; the independent
+        // supervisor retains the live reservation until actual termination.
+        backupJob_->cancel();
+        backupJob_->deleteLater();
+        backupJob_.clear();
+    }
+    if (backupJob_ || exportLockPending_ || vaultLockInProgress_) {
+        event->ignore();
+        ui_->centralwidget->setEnabled(false);
+        cancelVaultExport();
+        if (vaultLockInProgress_) {
+            const QPointer<MainWindow> guarded(this);
+            requestExternalLock([guarded](bool) { if (guarded) guarded->queueExportClose(); });
+        } else {
+            lockVault();
+        }
+        return;
+    }
     const bool generational = automaticBackup_
         && automaticBackup_->triggerMode()
             == services::BackupTriggerMode::Generational;
@@ -429,6 +548,8 @@ void MainWindow::closeEvent(QCloseEvent* event)
             || !rotationTerminal) {
             event->ignore();
             ui_->centralwidget->setEnabled(false);
+            menuBar()->setEnabled(false);
+            statusBar()->setEnabled(false);
             if (!generationalCloseDrainRequested_) {
                 generationalCloseDrainRequested_ = true;
                 QString drainError;
@@ -437,6 +558,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
                     // No progressive state can be supervised. Fall back to
                     // the pre-existing fail-closed shutdown path; do not
                     // claim that an unstarted generation was saved.
+                    lockVault();
                     automaticBackup_->shutdown();
                     if (!automaticBackup_->canClose())
                         return;
@@ -444,11 +566,32 @@ void MainWindow::closeEvent(QCloseEvent* event)
                     return;
                 }
             }
-            // lockVault() captures a committed generation before clearing the
-            // session, synchronously wipes keys and prevents new GUI work.
-            // The drain has already captured the current generation, but its
-            // queued dispatch still cannot run before this cleanup returns.
-            if (firstDrainClose) lockVault();
+            // The close flag blocks new leases. Keep the existing key and
+            // inactivity deadline only while a backup/rotation needs draining.
+            // Revoke earlier authorizations and close unsaved editors, without
+            // treating a pending close as an actual vault lock.
+            if (firstDrainClose) {
+                const auto current = automaticBackup_->generationalShutdownDrainState();
+                const bool nothingToDrain = current.status
+                        == services::GenerationalShutdownDrainStatus::Completed
+                    && (!generationalRotationController_
+                        || generationalRotationController_->idle());
+                if (nothingToDrain || vaultPath_.isEmpty() || !businessSessionUnlocked()
+                    || !inactivityTimer_.isActive() || inactivityTimer_.remainingTime() <= 0
+                    || !ensureLifecycleProtection() || sessionGeneration_ == 0) {
+                    lockVault();
+                } else {
+                    if (generationalBackupStatusController_)
+                        generationalBackupStatusController_->invalidateAuthenticatedSession();
+                    emit vaultEditorsMustClose();
+                    std::vector<QPointer<QDialog>> dialogs;
+                    for (auto* dialog : findChildren<QDialog*>())
+                        dialogs.emplace_back(dialog);
+                    for (const auto& dialog : dialogs) {
+                        if (dialog && dialog->isVisible()) dialog->reject();
+                    }
+                }
+            }
             const auto current =
                 automaticBackup_->generationalShutdownDrainState();
             const bool currentTerminal = current.status
@@ -476,40 +619,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
         QMainWindow::closeEvent(event);
         return;
     }
-    // Capture the last committed generation synchronously before entering the
-    // fail-closed window state. Delivery remains deferred and cannot delay the
-    // cleanup below.
-    if (automaticBackup_ && !vaultPath_.isEmpty())
-        automaticBackup_->requestPendingMutationsForLock(vaultPath_);
-    if (automaticBackup_ && !automaticBackup_->canClose()) {
-        automaticBackup_->shutdown();
-        if (!automaticBackup_->canClose()) {
-            event->ignore();
-            // Secret cleanup and Native Messaging invalidation never wait for
-            // actual child termination.
-            lockVault();
-            return;
-        }
-    }
-    if (backupJob_ && exportUncertain_ && !exportDialog_) {
-        // Unknown was already presented and acknowledged. The independent
-        // supervisor and inherited kernel locks outlive this facade/window.
-        backupJob_->cancel();
-        backupJob_->deleteLater();
-        backupJob_.clear();
-    }
-    if (backupJob_ || exportLockPending_ || vaultLockInProgress_) {
-        event->ignore();
-        ui_->centralwidget->setEnabled(false);
-        cancelVaultExport(); // BEFORE Qt can leave its event loop.
-        if (vaultLockInProgress_) {
-            const QPointer<MainWindow> guarded(this);
-            requestExternalLock([guarded](bool) { if (guarded) guarded->queueExportClose(); });
-        } else {
-            lockVault();
-        }
-        return; // completion/cancellation escalation drives the next close.
-    }
+    // Unsupported coordinator composition: still lock and never claim a backup.
     externalLockClosing_ = true;
     lockVault();
     if (exportDialog_) exportDialog_->accept();

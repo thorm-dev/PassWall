@@ -1,4 +1,9 @@
+#include "retired_restore_evidence_test.hpp"
+#include "native_request_test_helpers.hpp"
+#include "native/native_bridge_server.hpp"
+#include "native/native_message_limits.hpp"
 #include "gui/credential_editor_context.hpp"
+#include "gui/primary_safe_edit.hpp"
 #include "gui/global_backup_preferences_controller.hpp"
 #include "gui/global_backup_preferences_dialog.hpp"
 #include "gui/generational_backup_status_controller.hpp"
@@ -30,6 +35,9 @@
 #include <QComboBox>
 #include <QApplication>
 #include <QClipboard>
+#include <QContextMenuEvent>
+#include <QMimeData>
+#include <QMenu>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -44,6 +52,9 @@
 #include <QLineEdit>
 #include <QLabel>
 #include <QJsonDocument>
+#include <QJsonArray>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QListWidget>
 #include <QMessageBox>
 #include <QLockFile>
@@ -59,17 +70,44 @@
 #include <QScopeGuard>
 #include <QSignalBlocker>
 #include <cstring>
+#include <cstdarg>
+#include <cerrno>
+#include <QCryptographicHash>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <sys/stat.h>
+#ifdef Q_OS_LINUX
+#include <sys/resource.h>
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <chrono>
+#include <new>
+#include <utility>
+
+#ifdef PASSWALL_GUI_TESTING
+namespace passwall::tests {
+thread_local int failSummaryItemCountdown = 0;
+void beforeSummaryItemPublicationForTest()
+{
+    if (failSummaryItemCountdown > 0 && --failSummaryItemCountdown == 0)
+        throw std::bad_alloc();
+}
+}
+#endif
 
 #ifdef Q_OS_LINUX
 namespace passwall::tests {
+thread_local bool failRestoreTerminationObserver = false;
+void beforeRestoreTerminationObserverForTest()
+{
+    if (std::exchange(failRestoreTerminationObserver, false)) throw std::bad_alloc();
+}
 QString restoreWorkerPathOverride;
 QString restoreApplicationPathOverride;
 void setBackupSettingsTestWorker(QString path);
@@ -92,6 +130,11 @@ extern "C" QString wrappedRestoreApplicationPath() {
 namespace {
 std::atomic<bool> pausePreparationSync{false}, preparationSyncEntered{false}, releasePreparationSync{false};
 std::atomic<bool> failPreparationSync{false};
+// Target the real transient digest read, not the deleted registry fsync.
+std::atomic<bool> pausePrincipalDigest{false}, principalDigestEntered{false}, releasePrincipalDigest{false};
+std::atomic<bool> failPrincipalDigest{false};
+std::mutex principalDigestMutex;
+std::condition_variable principalDigestCondition;
 std::mutex preparationSyncMutex;
 std::condition_variable preparationSyncCondition;
 struct RotationCheckpointPause {
@@ -117,6 +160,49 @@ QString phaseSyncPath;
 QByteArray phaseSyncMarker;
 std::atomic<bool> phaseSyncFailed{false};
 const auto guiTestThread = std::this_thread::get_id();
+}
+namespace {
+thread_local bool refuseNextKeyNoaccess = false;
+thread_local bool interruptCredentialRollback = false;
+}
+extern "C" int __real_sodium_mprotect_noaccess(void*);
+extern "C" int __wrap_sodium_mprotect_noaccess(void* memory) {
+    if (refuseNextKeyNoaccess) {
+        refuseNextKeyNoaccess = false;
+        errno = EPERM;
+        return -1;
+    }
+    return __real_sodium_mprotect_noaccess(memory);
+}
+// Exercise exception unwinding after the real rollback, before its caller
+// can certify the result. This injection exists only in the GUI test binary.
+extern "C" int __real_sqlite3_exec(sqlite3*, const char*, int(*)(void*,int,char**,char**), void*, char**);
+extern "C" int __wrap_sqlite3_exec(sqlite3* db, const char* sql,
+    int(*callback)(void*,int,char**,char**), void* context, char** error)
+{
+    const int result = __real_sqlite3_exec(db, sql, callback, context, error);
+    if (interruptCredentialRollback && std::strcmp(sql, "ROLLBACK;") == 0) {
+        interruptCredentialRollback = false;
+        throw std::bad_alloc();
+    }
+    return result;
+}
+extern "C" int __real_open(const char*, int, ...);
+extern "C" int __wrap_open(const char* path, int flags, ...) {
+    if (flags == (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        && std::this_thread::get_id() != guiTestThread) {
+        if (failPrincipalDigest.exchange(false)) { errno = EIO; return -1; }
+        if (pausePrincipalDigest && !principalDigestEntered.exchange(true)) {
+            std::unique_lock lock(principalDigestMutex);
+            principalDigestCondition.wait(lock, [] { return releasePrincipalDigest.load(); });
+        }
+    }
+    if ((flags & O_CREAT) || ((flags & O_TMPFILE) == O_TMPFILE)) {
+        va_list arguments; va_start(arguments, flags);
+        const auto mode = va_arg(arguments, mode_t); va_end(arguments);
+        return __real_open(path, flags, mode);
+    }
+    return __real_open(path, flags);
 }
 extern "C" int __real_fsync(int);
 extern "C" int __wrap_fsync(int fd) {
@@ -151,6 +237,8 @@ extern "C" int __wrap_fsync(int fd) {
 namespace {
 thread_local QString restoreGrantFault;
 thread_local int restoreSendSlice = 0, restoreSendInterruptions = 0;
+thread_local int restoreAdmissionInterruptions = 0;
+thread_local bool restoreAdmissionAcknowledged = false;
 thread_local bool restorePasswordHeaderSent = false;
 }
 extern "C" ssize_t __real_send(int, const void*, size_t, int);
@@ -167,9 +255,15 @@ extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags)
         if (restoreGrantFault == "principal") grant["principal"] = grant["principal"].toString() + ".other";
         if (restoreGrantFault == "vault") grant["vault"] = different(grant["vault"].toString());
         if (restoreGrantFault == "inode") grant["inode"] = "0";
-        if (restoreGrantFault == "policy") grant["precaution-policy"] = "invalid";
+        if (restoreGrantFault == "birth-time") grant["birthTime"] = grant["birthTime"].toString() + "changed";
+        if (restoreGrantFault == "missing-birth-time") grant.remove("birthTime");
+        if (restoreGrantFault == "digest") grant["digest"] = different(grant["digest"].toString());
+        if (restoreGrantFault == "local") grant["local"] = QStringLiteral("00000000-0000-4000-8000-000000000001");
+        if (restoreGrantFault == "historical") { grant.remove("kind"); grant["local"] = QStringLiteral("00000000-0000-4000-8000-000000000001"); }
+        if (restoreGrantFault == "obsolete-policy") grant["precaution-policy"] = "required";
         if (restoreGrantFault == "session") message["session"] = different(message["session"].toString());
-        if (restoreGrantFault == "protocol") message["v"] = 2;
+        if (restoreGrantFault == "protocol") message["v"] = 1;
+        if (restoreGrantFault == "previous-protocol") message["v"] = wire::version - 1;
         message["grant"] = grant;
         auto changed = QJsonDocument(message).toJson(QJsonDocument::Compact);
         const auto header = wire::header(wire::Begin, changed.size());
@@ -177,6 +271,16 @@ extern "C" ssize_t __wrap_send(int fd, const void* data, size_t size, int flags)
         if (restoreGrantFault == "duplicate") changed += changed;
         const auto sent = __real_send(fd, changed.constData(), changed.size(), flags);
         return sent == changed.size() ? ssize_t(size) : -1;
+    }
+    // Keep the existing operational EINTR/EAGAIN regression independent
+    // of the new one-byte startup acknowledgement.
+    if (size == 1 && bytes[0] == wire::parentAdmission && !restorePasswordHeaderSent) {
+        if (restoreAdmissionInterruptions > 0) {
+            errno = restoreAdmissionInterruptions-- == 2 ? EINTR : EAGAIN; return -1;
+        }
+        const auto sent = __real_send(fd, data, size, flags);
+        if (sent == 1) restoreAdmissionAcknowledged = true;
+        return sent;
     }
     if (restoreSendInterruptions > 0) { errno = restoreSendInterruptions-- == 2 ? EINTR : EAGAIN; return -1; }
     return __real_send(fd, data, restoreSendSlice ? std::min<size_t>(size, restoreSendSlice) : size, flags);
@@ -464,6 +568,7 @@ protected:
     std::unique_ptr<QTemporaryDir> testDirectory;
     std::unique_ptr<MainWindow> window;
     QString vaultPath;
+    passwall::services::VaultFileIdentity fixtureIdentity;
 
     static void SetUpTestSuite()
     {
@@ -479,13 +584,15 @@ protected:
                            suiteDirectory->path());
 
         std::string error;
+        passwall::services::VaultFileIdentity identity;
         ASSERT_TRUE(passwall::services::VaultLifecycleService::createVault(
             suiteDirectory->filePath(QStringLiteral("template.pwdb")).toStdString(),
-            "fictitious-master-password", verificationKey, error));
+            "fictitious-master-password", verificationKey, error, &identity));
         Credential credential = makeCredential();
         const bool added = CredentialService::add(
             suiteDirectory->filePath(QStringLiteral("template.pwdb")).toStdString(),
-            verificationKey, credential, error);
+            verificationKey, credential, error,
+            passwall::services::BackupTriggerMode::Generational, &identity);
         entryId = credential.id;
         wipeCredential(credential);
         ASSERT_TRUE(added);
@@ -506,15 +613,14 @@ protected:
         vaultPath = testDirectory->filePath(QStringLiteral("vault.pwdb"));
         ASSERT_TRUE(QFile::copy(
             suiteDirectory->filePath(QStringLiteral("template.pwdb")), vaultPath));
-        // Each case opens a copy with the same vault_id then removes it. Do not
-        // reuse the previous case's registry (a missing original is deliberately
-        // ambiguous); preserve the original assertions on locking/dialogs.
-        QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, testDirectory->path());
-        QSettings::setPath(QSettings::NativeFormat, QSettings::SystemScope, testDirectory->path());
+        // Isolate each case's ordinary preferences and fictitious vault copy.
+        for (auto format : {QSettings::NativeFormat, QSettings::IniFormat})
+            for (auto scope : {QSettings::UserScope, QSettings::SystemScope})
+                QSettings::setPath(format, scope, testDirectory->path());
         QSettings settings("PassWall", "PassWall");
         settings.setValue("security/autoLockMinutes", 1);
         settings.setValue("vault/lastPath", vaultPath);
-        window = MainWindow::createForHistoricalTests();
+        window = MainWindow::createForGenerationalTests();
         // Existing editor/timer tests inject available lifecycle protection;
         // dedicated Linux tests below exercise the actual monitor handshake.
         window->setLifecycleProtectionValidator([] { return true; }, [] {});
@@ -522,6 +628,13 @@ protected:
         window->show();
         runBounded([&]() { unlock(); });
         ASSERT_TRUE(window->acquireLease().unlocked);
+        // Known fictitious copy just authenticated by the real GUI. Capture
+        // its identity before any direct CRUD and injected failure.
+        QString identityError;
+        ASSERT_TRUE(passwall::services::VaultPreferencesStore::inspectVault(
+            vaultPath, fixtureIdentity, identityError)) << identityError.toStdString();
+        ASSERT_TRUE(passwall::tests::registryAbsent(
+            passwall::services::VaultPreferencesStore().fileName()));
         auto* list = window->findChild<QListWidget*>(QStringLiteral("credentialsList"));
         ASSERT_NE(list, nullptr);
         ASSERT_EQ(list->count(), 1);
@@ -577,7 +690,7 @@ protected:
 
     void newLockedWindow()
     {
-        window = MainWindow::createForHistoricalTests();
+        window = MainWindow::createForGenerationalTests();
         window->setLifecycleProtectionValidator([] { return true; }, [] {});
         window->setLifecycleProtectionAvailable(true);
         window->show();
@@ -644,12 +757,23 @@ protected:
         const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(
             handle, sqlite3_close);
         ASSERT_EQ(result, SQLITE_OK);
-        // Les métadonnées de clé restent valides : le déverrouillage réussit,
-        // mais listSummaries() échoue réellement au déchiffrement de l'entrée.
+        // Les métadonnées de clé restent valides, mais l'admission doit
+        // désormais refuser l'entrée dont le ciphertext a été altéré.
         ASSERT_EQ(sqlite3_exec(database.get(),
             "UPDATE entries SET ciphertext = zeroblob(length(ciphertext));",
             nullptr, nullptr, nullptr), SQLITE_OK);
         ASSERT_EQ(sqlite3_changes(database.get()), 1);
+    }
+
+    void blockRefreshAfterAdmission(QObject& scope, passwall::storage::VaultOperationGuard& reservation)
+    {
+        auto* pages = window->findChild<QStackedWidget*>(QStringLiteral("stackedWidget"));
+        ASSERT_NE(pages, nullptr);
+        QObject::connect(pages, &QStackedWidget::currentChanged, &scope, [&, pages](int) {
+            if (pages->currentWidget() != window->findChild<QWidget*>(QStringLiteral("pageVault"))) return;
+            std::string error;
+            ASSERT_TRUE(reservation.tryReserve(vaultPath.toStdString(), error)) << error;
+        });
     }
 
     void duringRefreshError(
@@ -741,17 +865,16 @@ protected:
         std::string error;
         ASSERT_TRUE(CredentialService::add(
             vaultPath.toStdString(), verificationKey, added, error,
-            passwall::services::BackupTriggerMode::Generational))
+            passwall::services::BackupTriggerMode::Generational, &fixtureIdentity))
             << error;
     }
 
     passwall::services::VaultReplacementAuthorization prepareReplacement()
     {
         using namespace passwall::services;
-        QVector<VaultRegistration> records; QString error;
-        if (!VaultPreferencesStore().list(records, error) || records.size() != 1) { ADD_FAILURE(); return {}; }
+        QString error;
         std::optional<VaultReplacementAuthorization> authority;
-        window->requestReplacementAuthorization(records[0].localId,
+        window->requestReadableReplacementForTest(vaultPath,
             [&](VaultReplacementAuthorization value, QString failure) {
                 error = failure; authority.emplace(std::move(value));
             });
@@ -779,12 +902,11 @@ protected:
         auto authority = prepareReplacement();
         const std::string_view text = wrong ? "fictitious-wrong-master" : "fictitious-master-password";
         SecureBuffer password(text.size()); std::memcpy(password.data(), text.data(), text.size());
-        auto* job = window->startReplacementOperation(std::move(authority), source, std::move(password),
-            testDirectory->filePath("exceptional-precaution.db"));
+        auto* job = window->startReplacementOperation(std::move(authority), source, std::move(password));
         if (!job) { ADD_FAILURE(); return nullptr; }
         using Job = passwall::services::RestoreJob;
         QObject::connect(job, &Job::finished, window.get(), [&](auto r) { o.result = r; o.finished = true; });
-        QObject::connect(job, &Job::resultReceived, window.get(), [&](auto) { o.received = true; });
+        QObject::connect(job, &Job::resultReceived, window.get(), [&](auto r) { o.result = r; o.received = true; });
         QObject::connect(job, &Job::secretsCleared, window.get(), [&](auto p) { o.cleanup = p; });
         QObject::connect(job, &Job::processTerminated, window.get(), [&] { o.terminated = true; });
         return job;
@@ -933,15 +1055,13 @@ protected:
         EXPECT_TRUE(loaded.password.empty());
         EXPECT_TRUE(loaded.notes.empty());
         wipeCredential(loaded);
-        auto response = window->handleNativeRequest({
+        auto response = window->handleNativeRequest(passwall::test::nativeRequest(QJsonObject{
             {QStringLiteral("type"), QStringLiteral("get_credential")},
             {QStringLiteral("id"), QString::fromLatin1(QByteArray(
                 reinterpret_cast<const char*>(entryId.data()), entryId.size()).toHex())},
             {QStringLiteral("url"), QStringLiteral("https://example.test")}
-        });
-        const auto view = response.payloadView();
-        const auto object = QJsonDocument::fromJson(QByteArray::fromRawData(
-            reinterpret_cast<const char*>(view.data()), view.size())).object();
+        }));
+        const auto object = passwall::test::nativeResponse(response);
         EXPECT_FALSE(object.value(QStringLiteral("ok")).toBool());
         EXPECT_FALSE(object.contains(QStringLiteral("password")));
         EXPECT_FALSE(object.contains(QStringLiteral("notes")));
@@ -1024,7 +1144,7 @@ TEST_F(MainWindowEditorLockTest,
     std::string error;
     ASSERT_TRUE(CredentialService::add(
         vaultPath.toStdString(), verificationKey, added, error,
-        passwall::services::BackupTriggerMode::Generational)) << error;
+        passwall::services::BackupTriggerMode::Generational, &fixtureIdentity)) << error;
     ASSERT_EQ(coordinator->triggerMode(),
         passwall::services::BackupTriggerMode::Generational);
 
@@ -1058,7 +1178,7 @@ TEST_F(MainWindowEditorLockTest,
     GenerationalStatusKeepsPublicationRotationAndStaleTokensDistinct)
 {
     using namespace passwall::services;
-    AutomaticBackupCoordinator coordinator(VaultPreferencesStore(),
+    AutomaticBackupCoordinator coordinator(
         QStringLiteral("unused-test-worker"), 100, 100,
         BackupTriggerMode::Generational);
     GenerationalBackupRotationController rotation(coordinator);
@@ -1347,12 +1467,12 @@ TEST_F(MainWindowEditorLockTest,
         QStringLiteral("absentes"), Qt::CaseInsensitive));
     Credential added = makeCredential();
     added.id = {};
-    added.title = "Fictitious mutation while global preferences are absent";
+    added.title = "Fictitious mutation without global preferences";
     const auto wipe = qScopeGuard([&] { wipeCredential(added); });
     std::string mutationError;
     ASSERT_TRUE(CredentialService::add(
         vaultPath.toStdString(), verificationKey, added, mutationError,
-        BackupTriggerMode::Generational))
+        BackupTriggerMode::Generational, &fixtureIdentity))
         << mutationError;
     coordinator->requestPendingMutationsForLock(vaultPath);
     QCoreApplication::processEvents();
@@ -1807,7 +1927,7 @@ TEST_F(MainWindowEditorLockTest,
     added.title = "Fictitious production-composition commit";
     const auto wipe = qScopeGuard([&] { wipeCredential(added); });
     ASSERT_TRUE(CredentialService::add(emptyVault.toStdString(), emptyKey,
-        added, error, BackupTriggerMode::Generational)) << error;
+        added, error, BackupTriggerMode::Generational, &inspectedVault)) << error;
 
     // The production composition is intentionally not the 100 ms fixture.
     // It must retain the committed generation for the real 20-second window.
@@ -1848,7 +1968,7 @@ TEST_F(MainWindowEditorLockTest,
     second.title = "Fictitious production-composition close commit";
     const auto wipeSecond = qScopeGuard([&] { wipeCredential(second); });
     ASSERT_TRUE(CredentialService::add(emptyVault.toStdString(), emptyKey,
-        second, error, BackupTriggerMode::Generational)) << error;
+        second, error, BackupTriggerMode::Generational, &inspectedVault)) << error;
     EXPECT_FALSE(window->close());
     EXPECT_FALSE(window->acquireLease().unlocked);
     ASSERT_TRUE(passwall::tests::waitFor([&] { return results.size() == 2; },
@@ -2067,7 +2187,7 @@ TEST_F(MainWindowEditorLockTest,
         const auto wipe = qScopeGuard([&] { wipeCredential(added); });
         std::string error;
         EXPECT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
-            added, error, passwall::services::BackupTriggerMode::Generational))
+            added, error, passwall::services::BackupTriggerMode::Generational, &fixtureIdentity))
             << error;
     };
 
@@ -2091,7 +2211,8 @@ TEST_F(MainWindowEditorLockTest,
         passwall::services::GenerationalShutdownDrainStatus::NotRequested);
     EXPECT_FALSE(window->close());
     EXPECT_FALSE(window->close()); // Reentrant close cannot start another drain.
-    EXPECT_TRUE(invalidated);
+    EXPECT_FALSE(invalidated); // Access is suspended, not yet locked.
+    EXPECT_TRUE(inactivityTimer()->isActive());
     EXPECT_FALSE(window->acquireLease().unlocked);
     EXPECT_EQ(coordinator->generationalShutdownDrainState().status,
         passwall::services::GenerationalShutdownDrainStatus::WorkerActive)
@@ -2099,7 +2220,7 @@ TEST_F(MainWindowEditorLockTest,
     EXPECT_TRUE(coordinator->generationalShutdownDrainState().workerAlive)
         << pipelineDiagnostic().toStdString();
     // The session identity retained by the drain must still route a COMMIT
-    // that completes after secret cleanup into its own generation.
+    // that completes during the drain into its own generation.
     commit(QStringLiteral("late generation during close drain"));
     const quint64 lateGeneration = coordinator->mutationGeneration();
     ASSERT_GT(lateGeneration, closeGeneration);
@@ -2176,6 +2297,8 @@ TEST_F(MainWindowEditorLockTest,
         << pipelineDiagnostic().toStdString();
     EXPECT_TRUE(passwall::tests::waitFor([&] { return !window->isVisible(); },
         10000)) << pipelineDiagnostic().toStdString();
+    EXPECT_TRUE(invalidated);
+    EXPECT_FALSE(inactivityTimer()->isActive());
     EXPECT_EQ(offers.size(), 2) << pipelineDiagnostic().toStdString();
     EXPECT_EQ(results.size(), 2);
     ASSERT_EQ(rotations.size(), 2) << pipelineDiagnostic().toStdString();
@@ -2289,7 +2412,7 @@ TEST_F(MainWindowEditorLockTest,
     const auto wipe = qScopeGuard([&] { wipeCredential(added); });
     std::string error;
     ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
-        added, error, BackupTriggerMode::Generational)) << error;
+        added, error, BackupTriggerMode::Generational, &fixtureIdentity)) << error;
     ASSERT_TRUE(passwall::tests::waitFor([&] {
         return publications.size() == 2 && rotations.size() == 2;
     }, 10000));
@@ -2315,10 +2438,10 @@ TEST_F(MainWindowEditorLockTest,
     }
     Credential later = makeCredential();
     later.id = {};
-    later.title = "Fictitious publication with several excess versions";
+    later.title = "Fictitious publication with excess versions";
     const auto wipeLater = qScopeGuard([&] { wipeCredential(later); });
     ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
-        later, error, BackupTriggerMode::Generational)) << error;
+        later, error, BackupTriggerMode::Generational, &fixtureIdentity)) << error;
     ASSERT_TRUE(passwall::tests::waitFor([&] {
         return publications.size() == 3 && rotations.size() == 3;
     }, 10000));
@@ -2613,7 +2736,7 @@ TEST_F(MainWindowEditorLockTest,
 
     runBounded([&] { unlock(); });
     commitGenerationalCredential(
-        "Fictitious first publication before queued rotations");
+        "Fictitious publication before queued rotations");
     const bool firstPublicationSettled = passwall::tests::waitFor([&] {
         return publications.size() == 1 && rotations.size() == 1;
     }, 10000);
@@ -2641,7 +2764,7 @@ TEST_F(MainWindowEditorLockTest,
     const auto wipeFirst = qScopeGuard([&] { wipeCredential(first); });
     std::string error;
     ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
-        first, error, BackupTriggerMode::Generational)) << error;
+        first, error, BackupTriggerMode::Generational, &fixtureIdentity)) << error;
     const bool firstRotationPaused = passwall::tests::waitFor([&] {
         return publications.size() == 2 && pause.entered.load();
     }, 10000);
@@ -2658,10 +2781,10 @@ TEST_F(MainWindowEditorLockTest,
 
     Credential second = makeCredential();
     second.id = {};
-    second.title = "Fictitious publication queued behind active rotation";
+    second.title = "Fictitious publication queued behind rotation";
     const auto wipeSecond = qScopeGuard([&] { wipeCredential(second); });
     ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
-        second, error, BackupTriggerMode::Generational)) << error;
+        second, error, BackupTriggerMode::Generational, &fixtureIdentity)) << error;
     const bool secondPublished = passwall::tests::waitFor(
         [&] { return publications.size() == 3; }, 10000);
     ASSERT_TRUE(secondPublished) << progressDiagnostic();
@@ -2768,7 +2891,7 @@ TEST_F(MainWindowEditorLockTest,
             [&](GenerationalBackupRotationResult) { ++rotations; });
         runBounded([&] { unlock(); });
         commitGenerationalCredential(
-            "Fictitious generation with refused publication evidence");
+            "Fictitious generation with refused evidence");
         const bool terminalResultReceived = passwall::tests::waitFor(
             [&] { return publications.size() == 1; }, 10000);
         ASSERT_TRUE(terminalResultReceived)
@@ -2809,6 +2932,59 @@ TEST_F(MainWindowEditorLockTest,
 }
 
 TEST_F(MainWindowEditorLockTest,
+    GenerationalPublicationWithoutBirthTimesIsConfirmedButRotationRefused)
+{
+    using namespace passwall::services;
+    passwall::tests::setBackupSettingsTestWorker(QString::fromLatin1(EXPORT_FAKE_WORKER));
+    const auto resetWorker = qScopeGuard([] {
+        passwall::tests::setBackupSettingsTestWorker({});
+    });
+    const QString backupRoot = testDirectory->filePath(QStringLiteral("no-birth-rotation"));
+    ASSERT_TRUE(QDir().mkpath(backupRoot));
+    ASSERT_TRUE(GlobalBackupPreferencesStore().save({backupRoot, 7}).valid());
+    QFile selection(vaultPath + QStringLiteral(".fake-mode"));
+    ASSERT_TRUE(selection.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    const QByteArray mode("snapshot-no-birth-receipt");
+    ASSERT_EQ(selection.write(mode), mode.size());
+    selection.close();
+    window.reset();
+    QApplication::processEvents();
+    window = MainWindow::createForGenerationalTests();
+    window->setLifecycleProtectionValidator([] { return true; }, [] {});
+    window->setLifecycleProtectionAvailable(true);
+    window->show();
+    auto* coordinator = window->findChild<passwall::services::AutomaticBackupCoordinator*>(
+        QStringLiteral("automaticBackupCoordinator"));
+    auto* controller = window->findChild<GenerationalBackupRotationController*>(
+        QStringLiteral("generationalBackupRotationController"));
+    auto* status = window->findChild<passwall::gui::GenerationalBackupStatusController*>();
+    ASSERT_NE(coordinator, nullptr);
+    ASSERT_NE(controller, nullptr);
+    ASSERT_NE(status, nullptr);
+    QVector<MutationBackupResult> publications;
+    QVector<GenerationalBackupRotationResult> rotations;
+    QObject observer;
+    QObject::connect(coordinator, &AutomaticBackupCoordinator::mutationBatchSettled,
+        &observer, [&](MutationBackupResult result) { publications.push_back(std::move(result)); });
+    QObject::connect(controller, &GenerationalBackupRotationController::rotationSettled,
+        &observer, [&](GenerationalBackupRotationResult result) { rotations.push_back(std::move(result)); });
+    runBounded([&] { unlock(); });
+    commitGenerationalCredential("Fictitious copy without birth timestamps");
+    ASSERT_TRUE(passwall::tests::waitFor([&] {
+        return publications.size() == 1 && rotations.size() == 1 && controller->idle();
+    }, 10000));
+    EXPECT_EQ(publications.front().outcome, MutationBackupOutcome::Published);
+    ASSERT_TRUE(publications.front().publication.has_value());
+    EXPECT_TRUE(publications.front().publication->evidence.permitsPublication());
+    EXPECT_FALSE(publications.front().publication->evidence.permitsDeletion());
+    EXPECT_EQ(rotations.front().rotation.outcome, BackupSeriesRotationOutcome::Refused);
+    EXPECT_TRUE(QFileInfo::exists(publications.front().publication->destination));
+    EXPECT_TRUE(status->backupStatus().contains(QStringLiteral("publiée"), Qt::CaseInsensitive));
+    EXPECT_TRUE(status->rotationStatus().contains(QStringLiteral("refusée"), Qt::CaseInsensitive));
+    EXPECT_FALSE(status->retryAvailable());
+}
+
+TEST_F(MainWindowEditorLockTest,
     GenerationalDuplicateTerminalCallbackCannotStartASecondRotation)
 {
     using namespace passwall::services;
@@ -2842,7 +3018,7 @@ TEST_F(MainWindowEditorLockTest,
         [&](GenerationalBackupRotationResult) { ++rotations; });
     runBounded([&] { unlock(); });
     commitGenerationalCredential(
-        "Fictitious generation for duplicate terminal callback");
+        "Fictitious generation for duplicate callback");
     ASSERT_TRUE(passwall::tests::waitFor(
         [&] { return publication.has_value() && rotations == 1; }, 10000));
     coordinator->mutationBatchSettled(*publication);
@@ -3076,135 +3252,171 @@ TEST_F(MainWindowEditorLockTest,
 }
 
 TEST_F(MainWindowEditorLockTest,
-    GenerationalCloseFailureStaysLockedUntilReauthenticationAndExplicitRetry)
+    GenerationalCloseFailureKeepsSessionUnlessSecurityLocksAndRequiresExplicitRetry)
 {
     using namespace passwall::services;
-    const QString backupRoot = testDirectory->filePath(
-        QStringLiteral("close-failure-stay"));
-    ASSERT_TRUE(QDir().mkpath(backupRoot));
-    ASSERT_TRUE(GlobalBackupPreferencesStore().save({backupRoot, 7}).valid());
-    passwall::tests::setBackupSettingsTestWorker(
-        QString::fromLatin1(EXPORT_FAKE_WORKER));
-    const auto resetWorker = qScopeGuard([] {
-        passwall::tests::setBackupSettingsTestWorker({});
-    });
-    auto setWorkerMode = [&](const QByteArray& mode) {
-        QFile selection(vaultPath + QStringLiteral(".fake-mode"));
-        ASSERT_TRUE(selection.open(
-            QIODevice::WriteOnly | QIODevice::Truncate));
-        ASSERT_EQ(selection.write(mode), mode.size());
-    };
-    setWorkerMode("gated-enospc");
-
-    window.reset();
-    QApplication::processEvents();
-    window = MainWindow::createForGenerationalTests();
-    window->setLifecycleProtectionValidator([] { return true; }, [] {});
-    window->setLifecycleProtectionAvailable(true);
-    window->show();
-    auto* coordinator = window->findChild<passwall::services::AutomaticBackupCoordinator*>(
-        QStringLiteral("automaticBackupCoordinator"));
-    auto* status = window->findChild<
-        passwall::gui::GenerationalBackupStatusController*>();
-    ASSERT_NE(coordinator, nullptr);
-    ASSERT_NE(status, nullptr);
-    QVector<GenerationalBackupRequestOffer> offers;
-    QVector<MutationBackupResult> results;
-    QObject observer;
-    QObject::connect(coordinator,
-        &AutomaticBackupCoordinator::generationalBackupRequested,
-        &observer, [&](GenerationalBackupRequestOffer offer) {
-            offers.push_back(std::move(offer));
+    for (const bool timeout : {false, true}) {
+        SCOPED_TRACE(timeout ? "inactivity expires" : "authentication retained");
+        const QString backupRoot = testDirectory->filePath(
+            timeout ? QStringLiteral("close-failure-timeout")
+                    : QStringLiteral("close-failure-stay"));
+        ASSERT_TRUE(QDir().mkpath(backupRoot));
+        ASSERT_TRUE(GlobalBackupPreferencesStore().save({backupRoot, 7}).valid());
+        passwall::tests::setBackupSettingsTestWorker(
+            QString::fromLatin1(EXPORT_FAKE_WORKER));
+        const auto resetWorker = qScopeGuard([] {
+            passwall::tests::setBackupSettingsTestWorker({});
         });
-    QObject::connect(coordinator,
-        &AutomaticBackupCoordinator::mutationBatchSettled,
-        &observer, [&](MutationBackupResult result) {
-            results.push_back(std::move(result));
-        });
+        auto setWorkerMode = [&](const QByteArray& mode) {
+            QFile selection(vaultPath + QStringLiteral(".fake-mode"));
+            ASSERT_TRUE(selection.open(
+                QIODevice::WriteOnly | QIODevice::Truncate));
+            ASSERT_EQ(selection.write(mode), mode.size());
+        };
+        setWorkerMode("gated-enospc");
 
-    runBounded([&] { unlock(); });
-    commitGenerationalCredential(
-        "Fictitious generation failing during close");
-    QString readyMarker;
-    ASSERT_TRUE(passwall::tests::waitFor([&] {
-        QDirIterator markers(backupRoot, {QStringLiteral("*.ready")},
-            QDir::Files, QDirIterator::Subdirectories);
-        if (!markers.hasNext()) return false;
-        readyMarker = markers.next();
-        const auto operation = coordinator->generationalOperationState(
-            vaultPath);
-        return operation.phase == GenerationalOperationPhase::WorkerActive
-            && operation.workerAlive;
-    }, 10000));
-    ASSERT_EQ(offers.size(), 1);
-    EXPECT_FALSE(window->close());
-    EXPECT_FALSE(window->acquireLease().unlocked);
-    EXPECT_TRUE(window->isVisible());
+        window.reset();
+        QApplication::processEvents();
+        window = MainWindow::createForGenerationalTests();
+        window->setLifecycleProtectionValidator([] { return true; }, [] {});
+        window->setLifecycleProtectionAvailable(true);
+        window->show();
+        auto* coordinator = window->findChild<passwall::services::AutomaticBackupCoordinator*>(
+            QStringLiteral("automaticBackupCoordinator"));
+        auto* status = window->findChild<
+            passwall::gui::GenerationalBackupStatusController*>();
+        ASSERT_NE(coordinator, nullptr);
+        ASSERT_NE(status, nullptr);
+        QVector<GenerationalBackupRequestOffer> offers;
+        QVector<MutationBackupResult> results;
+        QObject observer;
+        QObject::connect(coordinator,
+            &AutomaticBackupCoordinator::generationalBackupRequested,
+            &observer, [&](GenerationalBackupRequestOffer offer) {
+                offers.push_back(std::move(offer));
+            });
+        QObject::connect(coordinator,
+            &AutomaticBackupCoordinator::mutationBatchSettled,
+            &observer, [&](MutationBackupResult result) {
+                results.push_back(std::move(result));
+            });
 
-    const QString readySuffix = QStringLiteral(".ready");
-    ASSERT_TRUE(readyMarker.endsWith(readySuffix));
-    QFile release(readyMarker.left(
-        readyMarker.size() - readySuffix.size())
-        + QStringLiteral(".release"));
-    ASSERT_TRUE(release.open(QIODevice::WriteOnly));
-    ASSERT_EQ(release.write("continue", 8), 8);
-    release.close();
-    ASSERT_TRUE(passwall::tests::waitFor([&] {
-        return results.size() == 1
-            && window->findChild<QMessageBox*>(
-                QStringLiteral("generationalCloseFailureNotice"));
-    }, 10000))
-        << generationalStatusDiagnostic(coordinator, status, vaultPath,
-               results.size(), 0).toStdString();
-    ASSERT_EQ(results[0].outcome, MutationBackupOutcome::Failed);
-    EXPECT_TRUE(results[0].workerTerminated);
-    auto* notice = window->findChild<QMessageBox*>(
-        QStringLiteral("generationalCloseFailureNotice"));
-    ASSERT_NE(notice, nullptr);
-    EXPECT_TRUE(notice->text().contains(
-        QStringLiteral("verrouillé"), Qt::CaseInsensitive));
-    EXPECT_TRUE(notice->text().contains(QStringLiteral("errno=28")));
-    EXPECT_FALSE(status->retryAvailable());
-    auto* stay = notice->findChild<QPushButton*>(
-        QStringLiteral("generationalCloseFailureStayButton"));
-    ASSERT_NE(stay, nullptr);
-    stay->click();
-    ASSERT_TRUE(passwall::tests::waitFor([&] {
-        return coordinator->generationalShutdownDrainState().status
-                == GenerationalShutdownDrainStatus::NotRequested
-            && window->findChild<QMessageBox*>(
-                QStringLiteral("generationalCloseFailureNotice")) == nullptr;
-    }));
-    EXPECT_TRUE(window->isVisible());
-    EXPECT_FALSE(window->acquireLease().unlocked);
-    auto* centralWidget = window->findChild<QWidget*>(
-        QStringLiteral("centralwidget"));
-    ASSERT_NE(centralWidget, nullptr);
-    EXPECT_TRUE(centralWidget->isEnabled());
-    EXPECT_TRUE(coordinator->generationalBackupSuspension(vaultPath).suspended);
-    EXPECT_FALSE(status->retryAvailable());
+        runBounded([&] { unlock(); });
+        const auto oldLease = window->acquireLease();
+        ASSERT_TRUE(oldLease.unlocked);
+        commitGenerationalCredential(
+            "Fictitious generation failing during close");
+        QString readyMarker;
+        ASSERT_TRUE(passwall::tests::waitFor([&] {
+            QDirIterator markers(backupRoot, {QStringLiteral("*.ready")},
+                QDir::Files, QDirIterator::Subdirectories);
+            if (!markers.hasNext()) return false;
+            readyMarker = markers.next();
+            const auto operation = coordinator->generationalOperationState(
+                vaultPath);
+            return operation.phase == GenerationalOperationPhase::WorkerActive
+                && operation.workerAlive;
+        }, 10000));
+        ASSERT_EQ(offers.size(), 1);
+        ASSERT_TRUE(inactivityTimer()->isActive());
+        const auto timerId = inactivityTimer()->timerId();
+        EXPECT_FALSE(window->close());
+        EXPECT_FALSE(window->acquireLease().unlocked);
+        EXPECT_FALSE(window->isLeaseCurrent(oldLease));
+        EXPECT_TRUE(window->isVisible());
+        EXPECT_TRUE(inactivityTimer()->isActive());
+        EXPECT_EQ(inactivityTimer()->timerId(), timerId);
+        auto* centralWidget = window->findChild<QWidget*>(
+            QStringLiteral("centralwidget"));
+        ASSERT_NE(centralWidget, nullptr);
+        EXPECT_FALSE(centralWidget->isEnabled());
+        QKeyEvent ignoredActivity(QEvent::KeyPress, Qt::Key_Shift, Qt::ShiftModifier);
+        QCoreApplication::sendEvent(centralWidget, &ignoredActivity);
+        EXPECT_EQ(inactivityTimer()->timerId(), timerId);
 
-    setWorkerMode("snapshot-published-file");
-    runBounded([&] { unlock(); });
-    ASSERT_TRUE(window->acquireLease().unlocked);
-    ASSERT_TRUE(status->retryAvailable());
-    auto* statusAction = window->findChild<QAction*>(
-        QStringLiteral("generationalBackupStatusAction"));
-    ASSERT_NE(statusAction, nullptr);
-    statusAction->trigger();
-    auto* retry = window->findChild<QPushButton*>(
-        QStringLiteral("generationalBackupRetryButton"));
-    ASSERT_NE(retry, nullptr);
-    ASSERT_TRUE(retry->isEnabled());
-    retry->click();
-    ASSERT_TRUE(passwall::tests::waitFor(
-        [&] { return results.size() == 2; }, 10000))
-        << generationalStatusDiagnostic(coordinator, status, vaultPath,
-               results.size(), 0).toStdString();
-    EXPECT_EQ(offers.size(), 2);
-    EXPECT_EQ(results[1].outcome, MutationBackupOutcome::Published);
-    EXPECT_TRUE(results[1].workerTerminated);
-    EXPECT_FALSE(status->retryAvailable());
+        const QString readySuffix = QStringLiteral(".ready");
+        ASSERT_TRUE(readyMarker.endsWith(readySuffix));
+        QFile release(readyMarker.left(
+            readyMarker.size() - readySuffix.size())
+            + QStringLiteral(".release"));
+        ASSERT_TRUE(release.open(QIODevice::WriteOnly));
+        ASSERT_EQ(release.write("continue", 8), 8);
+        release.close();
+        ASSERT_TRUE(passwall::tests::waitFor([&] {
+            return results.size() == 1
+                && window->findChild<QMessageBox*>(
+                    QStringLiteral("generationalCloseFailureNotice"));
+        }, 10000))
+            << generationalStatusDiagnostic(coordinator, status, vaultPath,
+                   results.size(), 0).toStdString();
+        ASSERT_EQ(results[0].outcome, MutationBackupOutcome::Failed);
+        EXPECT_TRUE(results[0].workerTerminated);
+        auto* notice = window->findChild<QMessageBox*>(
+            QStringLiteral("generationalCloseFailureNotice"));
+        ASSERT_NE(notice, nullptr);
+        EXPECT_TRUE(notice->text().contains(
+            QStringLiteral("verrouillé"), Qt::CaseInsensitive));
+        EXPECT_TRUE(notice->text().contains(QStringLiteral("errno=28")));
+        EXPECT_FALSE(status->retryAvailable());
+        EXPECT_TRUE(inactivityTimer()->isActive());
+        EXPECT_EQ(inactivityTimer()->timerId(), timerId);
+        if (timeout) {
+            inactivityTimer()->start(1); // Exercise the real timeout while the notice is open.
+            ASSERT_TRUE(passwall::tests::waitFor([&] {
+                return !inactivityTimer()->isActive();
+            }));
+            ASSERT_EQ(window->findChild<QMessageBox*>(
+                QStringLiteral("generationalCloseFailureNotice")), notice);
+            EXPECT_TRUE(notice->isVisible());
+        }
+        EXPECT_EQ(results.size(), 1);
+        auto* stay = notice->findChild<QPushButton*>(
+            QStringLiteral("generationalCloseFailureStayButton"));
+        ASSERT_NE(stay, nullptr);
+        stay->click();
+        ASSERT_TRUE(passwall::tests::waitFor([&] {
+            return coordinator->generationalShutdownDrainState().status
+                    == GenerationalShutdownDrainStatus::NotRequested
+                && window->findChild<QMessageBox*>(
+                    QStringLiteral("generationalCloseFailureNotice")) == nullptr;
+        }));
+        EXPECT_TRUE(window->isVisible());
+        EXPECT_EQ(window->acquireLease().unlocked, !timeout);
+        EXPECT_FALSE(window->isLeaseCurrent(oldLease));
+        EXPECT_TRUE(centralWidget->isEnabled());
+        EXPECT_TRUE(coordinator->generationalBackupSuspension(vaultPath).suspended);
+        EXPECT_EQ(status->retryAvailable(), !timeout);
+        EXPECT_EQ(inactivityTimer()->isActive(), !timeout);
+        if (!timeout) EXPECT_EQ(inactivityTimer()->timerId(), timerId);
+        EXPECT_EQ(results.size(), 1); // Stay is not a retry.
+
+        setWorkerMode("snapshot-published-file");
+        if (timeout) runBounded([&] { unlock(); });
+        ASSERT_TRUE(window->acquireLease().unlocked);
+        ASSERT_TRUE(status->retryAvailable());
+        auto* statusAction = window->findChild<QAction*>(
+            QStringLiteral("generationalBackupStatusAction"));
+        ASSERT_NE(statusAction, nullptr);
+        statusAction->trigger();
+        auto* retry = window->findChild<QPushButton*>(
+            QStringLiteral("generationalBackupRetryButton"));
+        ASSERT_NE(retry, nullptr);
+        ASSERT_TRUE(retry->isEnabled());
+        retry->click();
+        ASSERT_TRUE(passwall::tests::waitFor(
+            [&] { return results.size() == 2; }, 10000))
+            << generationalStatusDiagnostic(coordinator, status, vaultPath,
+                   results.size(), 0).toStdString();
+        EXPECT_EQ(offers.size(), 2);
+        EXPECT_EQ(results[1].outcome, MutationBackupOutcome::Published);
+        EXPECT_TRUE(results[1].workerTerminated);
+        EXPECT_FALSE(status->retryAvailable());
+        EXPECT_TRUE(window->isVisible()); // Successful retry must not resume the close.
+        EXPECT_TRUE(window->acquireLease().unlocked);
+        auto* rotation = window->findChild<GenerationalBackupRotationController*>();
+        ASSERT_NE(rotation, nullptr);
+        ASSERT_TRUE(passwall::tests::waitFor([&] { return rotation->idle(); }, 10000));
+    }
 }
 
 TEST_F(MainWindowEditorLockTest,
@@ -3243,13 +3455,14 @@ TEST_F(MainWindowEditorLockTest,
         });
     runBounded([&] { unlock(); });
     commitGenerationalCredential(
-        "Fictitious failed generation before explicit departure");
+        "Fictitious failure before explicit departure");
     ASSERT_TRUE(passwall::tests::waitFor(
         [&] { return results.size() == 1; }, 10000));
     ASSERT_EQ(results[0].outcome, MutationBackupOutcome::Failed);
 
     EXPECT_FALSE(window->close());
     EXPECT_FALSE(window->acquireLease().unlocked);
+    EXPECT_TRUE(inactivityTimer()->isActive());
     ASSERT_TRUE(passwall::tests::waitFor([&] {
         return window->findChild<QMessageBox*>(
             QStringLiteral("generationalCloseFailureNotice")) != nullptr;
@@ -3260,6 +3473,7 @@ TEST_F(MainWindowEditorLockTest,
     leave->click();
     EXPECT_TRUE(passwall::tests::waitFor(
         [&] { return !window->isVisible(); }, 10000));
+    EXPECT_FALSE(inactivityTimer()->isActive());
     EXPECT_EQ(results.size(), 1);
     EXPECT_TRUE(coordinator->generationalBackupSuspension(vaultPath).suspended);
 }
@@ -3322,7 +3536,7 @@ TEST_F(MainWindowEditorLockTest,
             });
         runBounded([&] { unlock(); });
         commitGenerationalCredential(
-            "Fictitious generation before rotation preference change");
+            "Fictitious generation before preference change");
         const bool publicationEnteredRotation = passwall::tests::waitFor([&] {
             return publication.has_value() && pause.entered.load();
         }, 10000);
@@ -3415,7 +3629,7 @@ TEST_F(MainWindowEditorLockTest,
         });
     runBounded([&] { unlock(); });
     commitGenerationalCredential(
-        "Fictitious first generation before deletion checkpoint");
+        "Fictitious generation before deletion checkpoint");
     ASSERT_TRUE(passwall::tests::waitFor([&] {
         return publications.size() == 1 && rotations.size() == 1;
     }, 10000));
@@ -3445,7 +3659,7 @@ TEST_F(MainWindowEditorLockTest,
     const auto wipe = qScopeGuard([&] { wipeCredential(added); });
     std::string error;
     ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
-        added, error, BackupTriggerMode::Generational)) << error;
+        added, error, BackupTriggerMode::Generational, &fixtureIdentity)) << error;
     const bool publicationEnteredRotation = passwall::tests::waitFor([&] {
         return publications.size() == 2 && pause.entered.load();
     }, 10000);
@@ -3632,7 +3846,7 @@ TEST_F(MainWindowEditorLockTest,
     setWorkerMode("snapshot-published-file");
     runBounded([&] { unlock(); });
     commitGenerationalCredential(
-        "Fictitious first generation before active-worker close");
+        "Fictitious generation before active-worker close");
     ASSERT_TRUE(passwall::tests::waitFor([&] { return results.size() == 1; }, 10000));
     ASSERT_EQ(results[0].outcome, MutationBackupOutcome::Published);
 
@@ -3643,7 +3857,7 @@ TEST_F(MainWindowEditorLockTest,
     const auto wipe = qScopeGuard([&] { wipeCredential(added); });
     std::string error;
     ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
-        added, error, passwall::services::BackupTriggerMode::Generational))
+        added, error, passwall::services::BackupTriggerMode::Generational, &fixtureIdentity))
         << error;
     ASSERT_TRUE(passwall::tests::waitFor([&] {
         const auto state = coordinator->generationalOperationState(vaultPath);
@@ -3736,7 +3950,7 @@ TEST_F(MainWindowEditorLockTest,
         });
     runBounded([&] { unlock(); });
     commitGenerationalCredential(
-        "Fictitious first generation before preference invalidation");
+        "Fictitious generation before invalidation");
     ASSERT_TRUE(passwall::tests::waitFor([&] { return results.size() == 1; }, 10000));
     ASSERT_EQ(results[0].outcome, MutationBackupOutcome::Published);
     invalidateNextCrud = true;
@@ -3747,7 +3961,7 @@ TEST_F(MainWindowEditorLockTest,
     const auto wipe = qScopeGuard([&] { wipeCredential(added); });
     std::string error;
     ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
-        added, error, passwall::services::BackupTriggerMode::Generational))
+        added, error, passwall::services::BackupTriggerMode::Generational, &fixtureIdentity))
         << error;
     ASSERT_TRUE(passwall::tests::waitFor([&] {
         return preferenceInvalidated && !invalidated.isEmpty();
@@ -3764,26 +3978,25 @@ TEST_F(MainWindowEditorLockTest,
 TEST_F(MainWindowEditorLockTest, ReplacementPreparationDoesNotBlockGuiAndLateResultCannotAuthorizeAfterRepeatedLock)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error;
-    ASSERT_TRUE(VaultPreferencesStore().list(records, error));
-    preparationSyncEntered = false; releasePreparationSync = false; pausePreparationSync = true;
+    QString error;
+    principalDigestEntered = false; releasePrincipalDigest = false; pausePrincipalDigest = true;
     bool complete = false, authorized = true;
     const auto release = qScopeGuard([&] {
-        releasePreparationSync = true; preparationSyncCondition.notify_all(); pausePreparationSync = false;
+        releasePrincipalDigest = true; principalDigestCondition.notify_all(); pausePrincipalDigest = false;
         passwall::tests::waitFor([&] { return complete; }, 10000);
     });
     int ticks = 0; QTimer heartbeat;
     QObject::connect(&heartbeat, &QTimer::timeout, [&] { ++ticks; }); heartbeat.start(0);
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
         authorized = a.valid(error); complete = true;
     });
-    ASSERT_TRUE(passwall::tests::waitFor([] { return preparationSyncEntered.load(); }, 10000));
+    ASSERT_TRUE(passwall::tests::waitFor([] { return principalDigestEntered.load(); }, 10000));
     EXPECT_FALSE(complete); EXPECT_GT(ticks, 0); EXPECT_FALSE(window->acquireLease().unlocked);
     bool cleaned = false;
     window->requestExternalLock([&](bool value) { cleaned = value; });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return cleaned; }));
     window->requestExternalLock([](bool) {}); // Already locked: still invalidates preparation generation.
-    releasePreparationSync = true; preparationSyncCondition.notify_all();
+    releasePrincipalDigest = true; principalDigestCondition.notify_all();
     ASSERT_TRUE(passwall::tests::waitFor([&] { return complete; }, 10000)); EXPECT_FALSE(authorized);
 }
 TEST_F(MainWindowEditorLockTest, RestoreRealWorkerUsesIssuedAuthorityAndCleansBeforePublication)
@@ -3809,18 +4022,127 @@ TEST_F(MainWindowEditorLockTest, RestoreRealWorkerUsesIssuedAuthorityAndCleansBe
     EXPECT_FALSE(window->isLeaseCurrent(oldLease));
     EXPECT_TRUE(QFile::exists(o.result.replacement.recoveryArtifact));
     EXPECT_TRUE(encryptedBytes(o.result.replacement.recoveryArtifact) == before);
-    EXPECT_TRUE(QFile::exists(testDirectory->filePath("exceptional-precaution.db")));
+    EXPECT_FALSE(QFile::exists(testDirectory->filePath("exceptional-precaution.db")));
     expectEntryCount(1); runBounded([&] { unlock(); });
     EXPECT_TRUE(window->acquireLease().unlocked); EXPECT_FALSE(window->isLeaseCurrent(oldLease));
 }
-TEST_F(MainWindowEditorLockTest, ReplacementAsyncPersistenceErrorCannotIssueAuthorityOrKeepReservation)
+TEST_F(MainWindowEditorLockTest, RestorePreparedWorkerUsesRealAuthorityOnceAndDoesNotBlockVault)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
-    failPreparationSync = true;
-    const auto reset = qScopeGuard([] { failPreparationSync = false; });
+    auto prepared = std::make_unique<RestoreJob>(QString::fromUtf8(RESTORE_TEST_WORKER));
+    ASSERT_TRUE(prepared->preinitialize()) << prepared->startError().toStdString();
+    auto* const sameJob = prepared.get();
+    window->adoptPreparedRestoreJob(std::move(prepared));
+    QString error;
+    ASSERT_TRUE(window->restoreWorkerAvailable(error)) << error.toStdString();
+    EXPECT_TRUE(window->acquireLease().unlocked);
+    bool locked = false;
+    window->requestExternalLock([&](bool ok) { locked = ok; });
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return locked; }));
+    EXPECT_TRUE(window->restoreWorkerAvailable(error));
+    runBounded([&] { unlock(); }); ASSERT_TRUE(window->acquireLease().unlocked);
+    const auto source = restoreSource();
+    RestoreObservation o;
+    ASSERT_EQ(startRestore(o, source), sameJob);
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 20000));
+    EXPECT_TRUE(o.finished); EXPECT_EQ(o.cleanup, RestoreCleanup::ConfirmedByWorker);
+    EXPECT_EQ(o.result.outcome, RestoreOutcome::EngineResult);
+    EXPECT_EQ(o.result.replacement.outcome, ReplacementOutcome::Replaced);
+    EXPECT_FALSE(window->restoreWorkerAvailable(error)); EXPECT_TRUE(error.contains("redémarrer"));
+    runBounded([&] { unlock(); }); EXPECT_TRUE(window->acquireLease().unlocked);
+}
+TEST_F(MainWindowEditorLockTest, RestoreObserverPreparationFailureDoesNotConsumeWorkerOrBlockLock)
+{
+    using namespace passwall::services;
+    auto prepared = std::make_unique<RestoreJob>(QString::fromUtf8(RESTORE_TEST_WORKER));
+    ASSERT_TRUE(prepared->preinitialize()) << prepared->startError().toStdString();
+    auto* const sameJob = prepared.get();
+    window->adoptPreparedRestoreJob(std::move(prepared));
+    const auto source = restoreSource();
+    const auto before = encryptedBytes(vaultPath);
+    auto authority = prepareReplacement();
+    QString error;
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    SecureBuffer password(16);
+    std::memset(password.data(), 42, password.size());
+    passwall::tests::failRestoreTerminationObserver = true;
+    const auto reset = qScopeGuard([] { passwall::tests::failRestoreTerminationObserver = false; });
+    EXPECT_EQ(window->startReplacementOperation(std::move(authority), source, std::move(password), &error), nullptr);
+    EXPECT_FALSE(passwall::tests::failRestoreTerminationObserver);
+    EXPECT_TRUE(error.contains(QStringLiteral("supervision")));
+    EXPECT_TRUE(sameJob->isPrepared());
+    EXPECT_FALSE(sameJob->isActive());
+    EXPECT_TRUE(encryptedBytes(vaultPath) == before);
+    {
+        passwall::storage::VaultOperationGuard reserve;
+        std::string failure;
+        EXPECT_TRUE(reserve.tryReserve(vaultPath.toStdString(), failure)) << failure;
+    }
+    bool replied = false, locked = false;
+    window->requestExternalLock([&](bool ok) { replied = true; locked = ok; });
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return replied; }));
+    EXPECT_TRUE(locked);
+    EXPECT_TRUE(window->restoreWorkerAvailable(error));
+    runBounded([&] { unlock(); });
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    RestoreObservation o;
+    ASSERT_EQ(startRestore(o, source), sameJob);
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 20000));
+    EXPECT_EQ(o.cleanup, RestoreCleanup::ConfirmedByWorker);
+    EXPECT_EQ(o.result.outcome, RestoreOutcome::EngineResult);
+    EXPECT_EQ(o.result.replacement.outcome, ReplacementOutcome::Replaced);
+}
+TEST_F(MainWindowEditorLockTest, RestoreObserverPreparationFailureDestroysUnstartedTestFacade)
+{
+    using namespace passwall::services;
+    const auto source = restoreSource();
+    auto authority = prepareReplacement();
+    QString error;
+    ASSERT_TRUE(authority.valid(error)) << error.toStdString();
+    SecureBuffer password(16);
+    std::memset(password.data(), 42, password.size());
+    passwall::tests::failRestoreTerminationObserver = true;
+    const auto reset = qScopeGuard([] { passwall::tests::failRestoreTerminationObserver = false; });
+    EXPECT_EQ(window->startReplacementOperation(std::move(authority), source, std::move(password), &error), nullptr);
+    EXPECT_FALSE(passwall::tests::failRestoreTerminationObserver);
+    EXPECT_TRUE(error.contains(QStringLiteral("supervision")));
+    EXPECT_TRUE(window->findChildren<RestoreJob*>().isEmpty());
+    bool replied = false, locked = false;
+    window->requestExternalLock([&](bool ok) { replied = true; locked = ok; });
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return replied; }));
+    EXPECT_TRUE(locked);
+    runBounded([&] { unlock(); });
+    EXPECT_TRUE(window->acquireLease().unlocked);
+}
+TEST_F(MainWindowEditorLockTest, RestorePreparedWorkerLossLeavesOrdinaryVaultSessionUsable)
+{
+    using namespace passwall::services;
+    auto prepared = std::make_unique<RestoreJob>(QString::fromUtf8(RESTORE_TEST_WORKER));
+    ASSERT_TRUE(prepared->preinitialize()) << prepared->startError().toStdString();
+    auto* job = prepared.get(); bool terminated = false;
+    QObject::connect(job, &RestoreJob::processTerminated, window.get(), [&] { terminated = true; });
+    window->adoptPreparedRestoreJob(std::move(prepared));
+    const auto lease = window->acquireLease(); ASSERT_TRUE(lease.unlocked);
+    job->cancel(); ASSERT_TRUE(passwall::tests::waitFor([&] { return terminated; }, 5000));
+    QString error; EXPECT_FALSE(window->restoreWorkerAvailable(error)); EXPECT_TRUE(error.contains("redémarrer"));
+    EXPECT_TRUE(window->isLeaseCurrent(lease)); expectEntryCount(1);
+    // The test-only issuer can still prepare a valid authorization; the
+    // production execution boundary must refuse it rather than relaunch.
+    const auto source = restoreSource(); const auto before = encryptedBytes(vaultPath);
+    auto authority = prepareReplacement();
+    SecureBuffer password(16); password.data()[0] = 42;
+    EXPECT_EQ(window->startReplacementOperation(std::move(authority), source, std::move(password), &error), nullptr);
+    EXPECT_TRUE(error.contains("redémarrer")); EXPECT_TRUE(encryptedBytes(vaultPath) == before);
+    runBounded([&] { unlock(); }); EXPECT_TRUE(window->acquireLease().unlocked);
+}
+TEST_F(MainWindowEditorLockTest, ReplacementAsyncDigestErrorCannotIssueAuthorityOrKeepReservation)
+{
+    using namespace passwall::services;
+    QString error;
+    failPrincipalDigest = true;
+    const auto reset = qScopeGuard([] { failPrincipalDigest = false; });
     bool complete = false, authorized = true;
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString e) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString e) {
         authorized = a.valid(error); EXPECT_FALSE(e.isEmpty()); complete = true;
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return complete; }, 10000)); EXPECT_FALSE(authorized);
@@ -3831,20 +4153,20 @@ TEST_F(MainWindowEditorLockTest, ReplacementAsyncPersistenceErrorCannotIssueAuth
 TEST_F(MainWindowEditorLockTest, ReplacementOwnerRefusesFileIdentityChangedDuringPreparationIo)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
-    preparationSyncEntered = false; releasePreparationSync = false; pausePreparationSync = true;
+    QString error;
+    principalDigestEntered = false; releasePrincipalDigest = false; pausePrincipalDigest = true;
     bool complete = false, authorized = true;
     const auto release = qScopeGuard([&] {
-        releasePreparationSync = true; preparationSyncCondition.notify_all(); pausePreparationSync = false;
+        releasePrincipalDigest = true; principalDigestCondition.notify_all(); pausePrincipalDigest = false;
         passwall::tests::waitFor([&] { return complete; }, 10000);
     });
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
         authorized = a.valid(error); complete = true;
     });
-    ASSERT_TRUE(passwall::tests::waitFor([] { return preparationSyncEntered.load(); }, 10000));
+    ASSERT_TRUE(passwall::tests::waitFor([] { return principalDigestEntered.load(); }, 10000));
     const auto displaced = testDirectory->filePath("externally-moved-principal.db");
     ASSERT_TRUE(QFile::rename(vaultPath, displaced)); ASSERT_TRUE(QFile::copy(displaced, vaultPath));
-    releasePreparationSync = true; preparationSyncCondition.notify_all();
+    releasePrincipalDigest = true; principalDigestCondition.notify_all();
     ASSERT_TRUE(passwall::tests::waitFor([&] { return complete; }, 10000)); EXPECT_FALSE(authorized);
     EXPECT_TRUE(QFile::exists(displaced)); EXPECT_FALSE(window->acquireLease().unlocked);
 }
@@ -3930,7 +4252,7 @@ TEST_F(MainWindowEditorLockTest, RestoreControl1OverPrivateBusCannotReplyBeforeG
     EXPECT_FALSE(reply->isError()); EXPECT_EQ(control.received, 1); EXPECT_FALSE(premature);
     EXPECT_NE(o.cleanup, RestoreCleanup::Pending); EXPECT_FALSE(window->acquireLease().unlocked);
 }
-TEST_F(MainWindowEditorLockTest, RestoreCancellationBeforeArmKeepsPreparedRecoveryAndPrincipal)
+TEST_F(MainWindowEditorLockTest, RestoreCancellationBeforeArmPreservesPrincipalAndNoJournal)
 {
     using namespace passwall::services;
     const auto source = restoreSource(); const auto before = encryptedBytes(vaultPath);
@@ -3941,7 +4263,8 @@ TEST_F(MainWindowEditorLockTest, RestoreCancellationBeforeArmKeepsPreparedRecove
     ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 15000));
     EXPECT_EQ(o.result.replacement.outcome, ReplacementOutcome::CancelledBeforeEngagement);
     EXPECT_TRUE(encryptedBytes(vaultPath) == before);
-    QString error; EXPECT_EQ(VaultPreferencesStore().recoveryAccess(vaultPath, error), VaultRecoveryAccess::RecoveryRequired);
+    QString error;
+    EXPECT_TRUE(passwall::tests::registryAbsent(VaultPreferencesStore().fileName()));
 }
 TEST_F(MainWindowEditorLockTest, RestoreCancellationAfterArmCannotClaimNoEngagement)
 {
@@ -3988,8 +4311,8 @@ TEST_F(MainWindowEditorLockTest, RestoreCannotIssueASecondAuthorityOrReuseTheMov
     bool refused = false;
     QObject::connect(job, &RestoreJob::phaseChanged, window.get(), [&](auto p) {
         if (p != ReplacementCheckpoint::BeforeWork) return;
-        QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
-        window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+        QString error;
+        window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
             refused = !a.valid(error);
         });
         job->cancel();
@@ -3999,7 +4322,11 @@ TEST_F(MainWindowEditorLockTest, RestoreCannotIssueASecondAuthorityOrReuseTheMov
 TEST_F(MainWindowEditorLockTest, RestorePartialWritesEintrAndEagainDoNotCopyPasswordIntoQt)
 {
     using namespace passwall::services;
-    const auto reset = qScopeGuard([] { restoreSendSlice = 0; restoreSendInterruptions = 0; });
+    const auto reset = qScopeGuard([] {
+        restoreSendSlice = 0; restoreSendInterruptions = 0; restorePasswordHeaderSent = false;
+        restoreAdmissionAcknowledged = false;
+    });
+    restorePasswordHeaderSent = false; restoreAdmissionAcknowledged = false;
     restoreSendSlice = 1; restoreSendInterruptions = 2;
     const auto source = restoreSource(); RestoreObservation o;
     ASSERT_NE(startRestore(o, source), nullptr);
@@ -4007,23 +4334,148 @@ TEST_F(MainWindowEditorLockTest, RestorePartialWritesEintrAndEagainDoNotCopyPass
     EXPECT_EQ(o.result.outcome, RestoreOutcome::EngineResult);
     EXPECT_EQ(o.result.replacement.outcome, ReplacementOutcome::Replaced);
     EXPECT_EQ(o.cleanup, RestoreCleanup::ConfirmedByWorker);
+    EXPECT_EQ(restoreSendInterruptions, 0);
+    EXPECT_TRUE(restoreAdmissionAcknowledged);
+}
+TEST_F(MainWindowEditorLockTest, RestoreAdmissionRetriesInterruptedAcknowledgementBeforeGrant)
+{
+    using namespace passwall::services;
+    const auto reset = qScopeGuard([] {
+        restoreAdmissionInterruptions = 0; restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    });
+    restoreAdmissionInterruptions = 2; restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    const auto source = restoreSource(); RestoreObservation o;
+    ASSERT_NE(startRestore(o, source), nullptr);
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 20000));
+    EXPECT_EQ(restoreAdmissionInterruptions, 0);
+    EXPECT_TRUE(restoreAdmissionAcknowledged);
+    EXPECT_TRUE(restorePasswordHeaderSent);
+    EXPECT_EQ(o.result.outcome, RestoreOutcome::EngineResult);
+    EXPECT_EQ(o.result.replacement.outcome, ReplacementOutcome::Replaced);
+    EXPECT_EQ(o.cleanup, RestoreCleanup::ConfirmedByWorker);
+}
+TEST_F(MainWindowEditorLockTest, RestoreMemlockRefusalBeforeReadyDoesNotSendPasswordOrModifyVault)
+{
+    using namespace passwall::services;
+    const auto reset = qScopeGuard([] {
+        qunsetenv("PW_RESTORE_TEST_MEMLOCK_REFUSAL");
+        restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    });
+    ASSERT_TRUE(qputenv("PW_RESTORE_TEST_MEMLOCK_REFUSAL", "1"));
+    restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    const auto source = restoreSource(); const auto before = encryptedBytes(vaultPath);
+    RestoreObservation o; ASSERT_NE(startRestore(o, source), nullptr);
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 15000));
+    EXPECT_TRUE(o.finished); EXPECT_TRUE(o.received);
+    EXPECT_TRUE(restoreAdmissionAcknowledged); EXPECT_FALSE(restorePasswordHeaderSent);
+    EXPECT_EQ(o.result.outcome, RestoreOutcome::Refused);
+    EXPECT_TRUE(o.result.replacementStatusKnown);
+    EXPECT_EQ(o.result.replacement.outcome, ReplacementOutcome::NotReplaced);
+    EXPECT_TRUE(o.result.replacement.diagnostic.contains(QStringLiteral("verrouiller la mémoire")));
+    EXPECT_EQ(o.cleanup, RestoreCleanup::ConfirmedByWorker);
+    EXPECT_TRUE(encryptedBytes(vaultPath) == before);
+    passwall::storage::VaultOperationGuard reservation; std::string failure;
+    EXPECT_TRUE(reservation.tryReserve(vaultPath.toStdString(), failure)) << failure;
+}
+TEST_F(MainWindowEditorLockTest, RestoreProtectionRefusalDoesNotSendPasswordOrModifyVault)
+{
+    using namespace passwall::services;
+    const auto reset = qScopeGuard([] {
+        qunsetenv("PW_RESTORE_TEST_PROTECTION_REFUSAL");
+        restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    });
+    ASSERT_TRUE(qputenv("PW_RESTORE_TEST_PROTECTION_REFUSAL", "1"));
+    restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    const auto source = restoreSource(); const auto before = encryptedBytes(vaultPath);
+    RestoreObservation o; ASSERT_NE(startRestore(o, source), nullptr);
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 15000));
+    EXPECT_TRUE(o.finished); EXPECT_FALSE(o.received);
+    EXPECT_TRUE(restoreAdmissionAcknowledged); EXPECT_FALSE(restorePasswordHeaderSent);
+    EXPECT_EQ(o.result.outcome, RestoreOutcome::Unknown);
+    EXPECT_EQ(o.cleanup, RestoreCleanup::ConfirmedProcessTermination);
+    EXPECT_TRUE(encryptedBytes(vaultPath) == before);
+    passwall::storage::VaultOperationGuard reservation; std::string failure;
+    EXPECT_TRUE(reservation.tryReserve(vaultPath.toStdString(), failure)) << failure;
+}
+TEST_F(MainWindowEditorLockTest, RestoreAdmissionRefusesCorrectHelloFromDifferentExecutable)
+{
+    using namespace passwall::services;
+    const auto source = restoreSource(); const auto before = encryptedBytes(vaultPath);
+    const auto fakeWorker = testDirectory->filePath("fictitious-restore-worker");
+    QFile script(fakeWorker); ASSERT_TRUE(script.open(QIODevice::WriteOnly));
+    const QByteArray content = QByteArray("#!/bin/bash\nprintf '") + restore_protocol::workerHello
+        + "' >&\"$2\" || exit 78\nexec /usr/bin/sleep 30\n";
+    ASSERT_EQ(script.write(content), content.size()); script.close();
+    ASSERT_EQ(::chmod(QFile::encodeName(fakeWorker).constData(), 0755), 0);
+    const auto reset = qScopeGuard([] {
+        passwall::tests::overrideRestoreExecutablePaths({}, {});
+        restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    });
+    passwall::tests::overrideRestoreExecutablePaths(fakeWorker, {});
+    restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    RestoreObservation o; ASSERT_NE(startRestore(o, source), nullptr);
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 15000));
+    EXPECT_TRUE(o.finished); EXPECT_FALSE(o.received);
+    EXPECT_FALSE(restoreAdmissionAcknowledged); EXPECT_FALSE(restorePasswordHeaderSent);
+    EXPECT_EQ(o.result.outcome, RestoreOutcome::Unknown);
+    EXPECT_TRUE(o.result.diagnostic.contains("ne correspond plus")) << o.result.diagnostic.toStdString();
+    EXPECT_EQ(o.cleanup, RestoreCleanup::ConfirmedProcessTermination);
+    EXPECT_TRUE(encryptedBytes(vaultPath) == before);
+    EXPECT_FALSE(window->acquireLease().unlocked);
+}
+TEST_F(MainWindowEditorLockTest, RestoreAdmissionTimeoutTerminatesSilentWorkerWithoutGrant)
+{
+    using namespace passwall::services;
+    const auto source = restoreSource(); const auto before = encryptedBytes(vaultPath);
+    const auto fakeWorker = testDirectory->filePath("silent-restore-worker");
+    QFile script(fakeWorker); ASSERT_TRUE(script.open(QIODevice::WriteOnly));
+    const QByteArray content("#!/bin/bash\nexec /usr/bin/sleep 30\n");
+    ASSERT_EQ(script.write(content), content.size()); script.close();
+    ASSERT_EQ(::chmod(QFile::encodeName(fakeWorker).constData(), 0755), 0);
+    const auto reset = qScopeGuard([] {
+        passwall::tests::overrideRestoreExecutablePaths({}, {});
+        restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    });
+    passwall::tests::overrideRestoreExecutablePaths(fakeWorker, {});
+    restoreAdmissionAcknowledged = false; restorePasswordHeaderSent = false;
+    RestoreObservation o; ASSERT_NE(startRestore(o, source), nullptr);
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 20000));
+    EXPECT_TRUE(o.finished); EXPECT_FALSE(o.received);
+    EXPECT_FALSE(restoreAdmissionAcknowledged); EXPECT_FALSE(restorePasswordHeaderSent);
+    EXPECT_EQ(o.result.outcome, RestoreOutcome::Unknown);
+    EXPECT_TRUE(o.result.diagnostic.contains("délai de démarrage dépassé")) << o.result.diagnostic.toStdString();
+    EXPECT_EQ(o.cleanup, RestoreCleanup::ConfirmedProcessTermination);
+    EXPECT_TRUE(encryptedBytes(vaultPath) == before);
+    passwall::storage::VaultOperationGuard reservation; std::string failure;
+    EXPECT_TRUE(reservation.tryReserve(vaultPath.toStdString(), failure)) << failure;
 }
 class RestoreDelegationRejectTest : public MainWindowEditorLockTest, public ::testing::WithParamInterface<const char*> {};
 TEST_P(RestoreDelegationRejectTest, CorruptedDelegationNeverReceivesPasswordOrChangesPrincipal)
 {
     using namespace passwall::services;
-    const auto reset = qScopeGuard([] { restoreGrantFault.clear(); restorePasswordHeaderSent = false; });
+    const auto reset = qScopeGuard([] {
+        restoreGrantFault.clear(); restorePasswordHeaderSent = false;
+        qunsetenv("PW_RESTORE_TEST_FORBID_ADMISSION");
+    });
     restoreGrantFault = QString::fromLatin1(GetParam()); restorePasswordHeaderSent = false;
+    if (restoreGrantFault == "historical")
+        ASSERT_TRUE(qputenv("PW_RESTORE_TEST_FORBID_ADMISSION", "1"));
     const auto source = restoreSource(); const auto before = encryptedBytes(vaultPath);
     RestoreObservation o; ASSERT_NE(startRestore(o, source), nullptr);
     ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 10000));
     EXPECT_FALSE(restorePasswordHeaderSent); EXPECT_TRUE(encryptedBytes(vaultPath) == before);
     EXPECT_TRUE(o.result.outcome == RestoreOutcome::Unknown || o.result.outcome == RestoreOutcome::Refused);
+    if (restoreGrantFault == "historical") {
+        EXPECT_EQ(o.result.outcome, RestoreOutcome::Refused);
+        EXPECT_TRUE(o.result.replacementStatusKnown);
+        EXPECT_TRUE(o.result.replacement.diagnostic.contains("historique interdite"));
+    }
     EXPECT_FALSE(window->acquireLease().unlocked);
 }
 INSTANTIATE_TEST_SUITE_P(PrivateProtocol, RestoreDelegationRejectTest,
-    ::testing::Values("uuid", "principal", "vault", "inode", "policy",
-        "session", "protocol", "duplicate"));
+    ::testing::Values("uuid", "principal", "vault", "inode", "obsolete-policy",
+        "session", "protocol", "duplicate", "birth-time", "missing-birth-time",
+        "digest", "local", "historical", "previous-protocol"));
 class RestoreTerminalRejectTest : public MainWindowEditorLockTest, public ::testing::WithParamInterface<const char*> {};
 TEST_P(RestoreTerminalRejectTest, DataAfterTerminalResultCannotBecomeFullSuccess)
 {
@@ -4076,9 +4528,9 @@ TEST_F(MainWindowEditorLockTest, RestoreResultDoesNotReleaseNewInodeReservationB
     EXPECT_FALSE(access.tryAccess(vaultPath.toStdString(), error));
     // A hard-link alias is rejected for a separate reason. Reserve the new
     // inode's recovery-name counterpart too: both participating names stay held.
-    QVector<VaultRegistration> records; QString failure;
-    ASSERT_TRUE(VaultPreferencesStore().list(records, failure)); ASSERT_TRUE(records[0].resolvedReplacement);
-    const auto artifact = records[0].resolvedReplacement->recoveryArtifacts[0];
+    ASSERT_TRUE(o.result.replacementStatusKnown);
+    const auto artifact = o.result.replacement.recoveryArtifact;
+    ASSERT_FALSE(artifact.isEmpty()); ASSERT_TRUE(QFile::exists(artifact));
     EXPECT_FALSE(access.tryAccess(artifact.toStdString(), error));
     const auto alias = testDirectory->filePath("new-inode-alias.db");
     ASSERT_EQ(::link(QFile::encodeName(vaultPath), QFile::encodeName(alias)), 0);
@@ -4140,7 +4592,7 @@ TEST_F(MainWindowEditorLockTest, RestoreAbnormalExitAfterResultPreservesKnownRep
 }
 
 class RestoreCrashTest : public MainWindowEditorLockTest, public ::testing::WithParamInterface<int> {};
-TEST_P(RestoreCrashTest, ActualWorkerExitPreservesFenceAndNeverRepeatsExchange)
+TEST_P(RestoreCrashTest, ActualWorkerExitPreservesFilesAndNeverRepeatsExchange)
 {
     using namespace passwall::services;
     const int phase = GetParam();
@@ -4148,25 +4600,36 @@ TEST_P(RestoreCrashTest, ActualWorkerExitPreservesFenceAndNeverRepeatsExchange)
     if (phase < 0) qputenv("PW_RESTORE_LOSE_RESULT", "1");
     else qputenv("PW_RESTORE_CRASH_PHASE", QByteArray::number(phase));
     const auto source = restoreSource(); const auto before = encryptedBytes(vaultPath);
+    const auto sourceBefore = encryptedBytes(source);
+    const auto config = VaultPreferencesStore().fileName();
+    const auto registry = encryptedBytes(config);
+    struct stat initial {}, current {};
+    ASSERT_EQ(::lstat(QFile::encodeName(vaultPath), &initial), 0);
     RestoreObservation o; ASSERT_NE(startRestore(o, source), nullptr);
     ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 15000));
     EXPECT_EQ(o.result.outcome, RestoreOutcome::Unknown); EXPECT_FALSE(window->acquireLease().unlocked);
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
-    ASSERT_EQ(records.size(), 1); const auto& record = records[0];
-    const auto intent = record.replacement ? record.replacement : record.resolvedReplacement; ASSERT_TRUE(intent);
-    const auto recovery = VaultReplacementAuthorization::recoverReplacement(VaultPreferencesStore(), record.localId,
-        intent->operationId, ReplacementRecoveryAction::Inspect);
+    EXPECT_FALSE(o.result.replacementStatusKnown);
+    EXPECT_EQ(encryptedBytes(config), registry); EXPECT_EQ(encryptedBytes(source), sourceBefore);
+    ASSERT_EQ(::lstat(QFile::encodeName(vaultPath), &current), 0);
+    const auto candidates = QDir(testDirectory->path()).entryList({".passwall-restore-*"}, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot);
     if (phase == int(ReplacementCheckpoint::BeforeWork)) {
-        EXPECT_EQ(recovery.layout, ReplacementLayout::PreparedIntact); EXPECT_TRUE(encryptedBytes(vaultPath) == before);
+        EXPECT_TRUE(candidates.isEmpty()); EXPECT_EQ(current.st_ino, initial.st_ino);
+        EXPECT_EQ(encryptedBytes(vaultPath), before);
         EXPECT_EQ(o.cleanup, RestoreCleanup::ConfirmedProcessTermination);
-    } else if (phase == int(ReplacementCheckpoint::Armed)) {
-        EXPECT_EQ(recovery.layout, ReplacementLayout::ArmedBeforeExchange); EXPECT_TRUE(encryptedBytes(vaultPath) == before);
-    } else if (phase == int(ReplacementCheckpoint::AfterExchange) || phase == int(ReplacementCheckpoint::AfterDirectorySync)) {
-        EXPECT_EQ(recovery.layout, ReplacementLayout::ArmedAfterExchange);
-        EXPECT_TRUE(encryptedBytes(intent->recoveryArtifacts[0]) == before);
-    } else EXPECT_EQ(recovery.layout, ReplacementLayout::Resolved);
-    // Inspection never substitutes/clears recovery or deletes the old principal.
-    EXPECT_TRUE(QFile::exists(vaultPath));
+    } else {
+        ASSERT_EQ(candidates.size(), 1);
+        const auto artifact = testDirectory->filePath(candidates.front() + "/candidate.db");
+        struct stat retained {}; ASSERT_EQ(::lstat(QFile::encodeName(artifact), &retained), 0);
+        if (phase == int(ReplacementCheckpoint::Armed)) {
+            EXPECT_EQ(current.st_ino, initial.st_ino); EXPECT_NE(retained.st_ino, initial.st_ino);
+            EXPECT_EQ(encryptedBytes(vaultPath), before);
+        } else {
+            EXPECT_NE(current.st_ino, initial.st_ino); EXPECT_EQ(retained.st_ino, initial.st_ino);
+            EXPECT_EQ(encryptedBytes(artifact), before);
+        }
+    }
+    passwall::storage::VaultOperationGuard access; std::string failure;
+    EXPECT_TRUE(access.tryAccess(vaultPath.toStdString(), failure));
 }
 INSTANTIATE_TEST_SUITE_P(WorkerInterruptions, RestoreCrashTest, ::testing::Values(
     int(passwall::services::ReplacementCheckpoint::BeforeWork),
@@ -4178,14 +4641,23 @@ TEST_F(MainWindowEditorLockTest, RestoreParentExitProbe)
     const auto root = qEnvironmentVariable("PW_RESTORE_PARENT_ROOT");
     if (root.isEmpty()) GTEST_SKIP() << "Subprocess helper only";
     using namespace passwall::services;
-    const auto source = restoreSource(); RestoreObservation o;
+    const auto source = restoreSource();
+    const auto config = VaultPreferencesStore().fileName();
+    const auto hash = [](const QString& path) { return QString::fromLatin1(QCryptographicHash::hash(encryptedBytes(path), QCryptographicHash::Sha256).toHex()); };
+    const auto originalHash = hash(vaultPath), registryHash = hash(config), sourceHash = hash(source);
+    struct stat initial {}; ASSERT_EQ(::lstat(QFile::encodeName(vaultPath), &initial), 0);
+    RestoreObservation o;
     auto* job = startRestore(o, source); ASSERT_NE(job, nullptr);
     QObject::connect(job, &RestoreJob::phaseChanged, window.get(), [&](auto p) {
         if (p != ReplacementCheckpoint::Armed) return;
-        QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
-        ASSERT_EQ(records.size(), 1); ASSERT_TRUE(records[0].replacement);
-        const QJsonObject object{{"config", VaultPreferencesStore().fileName()}, {"local", records[0].localId},
-            {"principal", vaultPath}, {"operation", records[0].replacement->operationId}};
+        const auto candidates = QDir(testDirectory->path()).entryList({".passwall-restore-*"}, QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot);
+        ASSERT_EQ(candidates.size(), 1);
+        const auto artifact = testDirectory->filePath(candidates.front() + "/candidate.db");
+        ASSERT_EQ(hash(vaultPath), originalHash); ASSERT_EQ(hash(config), registryHash);
+        ASSERT_EQ(hash(source), sourceHash);
+        const QJsonObject object{{"config", config}, {"principal", vaultPath}, {"source", source}, {"artifact", artifact},
+            {"configHash", registryHash}, {"principalHash", originalHash}, {"sourceHash", sourceHash}, {"artifactHash", hash(artifact)},
+            {"inode", QString::number(qulonglong(initial.st_ino))}};
         QFile metadata(root + "/probe.json"); ASSERT_TRUE(metadata.open(QIODevice::WriteOnly));
         const auto bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
         ASSERT_EQ(metadata.write(bytes), bytes.size()); metadata.close(); ::_exit(88);
@@ -4219,22 +4691,25 @@ TEST_F(MainWindowEditorLockTest, RestoreWindowCloseRequestsCancellationWithoutWa
         QTimer::singleShot(0, window.get(), [&] { eventProcessed = true; });
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated && eventProcessed; }, 15000));
-    EXPECT_TRUE(closed); EXPECT_FALSE(window->acquireLease().unlocked);
+    EXPECT_FALSE(closed); // The unified close path is asynchronous.
+    ASSERT_TRUE(passwall::tests::waitFor([&] { return !window->isVisible(); }));
+    EXPECT_FALSE(window->acquireLease().unlocked);
     EXPECT_EQ(o.result.replacement.outcome, ReplacementOutcome::CancelledBeforeEngagement);
 }
 TEST_F(MainWindowEditorLockTest, RestoreReservationDoesNotBlockBusinessOperationsOfAnotherVault)
 {
     using namespace passwall::services;
     const auto other = testDirectory->filePath("independent.db"); SecureBuffer otherKey(0); std::string failure;
-    ASSERT_TRUE(VaultLifecycleService::createVault(other.toStdString(), "fictitious-independent-master", otherKey, failure));
+    VaultFileIdentity otherIdentity;
+    ASSERT_TRUE(VaultLifecycleService::createVault(other.toStdString(), "fictitious-independent-master", otherKey, failure, &otherIdentity));
     const auto source = restoreSource(); RestoreObservation o;
     auto* job = startRestore(o, source); ASSERT_NE(job, nullptr); bool exercised = false;
     QObject::connect(job, &RestoreJob::phaseChanged, window.get(), [&](auto p) {
         if (p != ReplacementCheckpoint::BeforeWork) return;
         auto credential = makeCredential(); const auto wipe = qScopeGuard([&] { wipeCredential(credential); });
-        EXPECT_TRUE(CredentialService::add(other.toStdString(), otherKey, credential, failure));
-        EXPECT_TRUE(CredentialService::update(other.toStdString(), otherKey, credential, failure));
-        EXPECT_TRUE(CredentialService::remove(other.toStdString(), otherKey, credential.id, failure));
+        EXPECT_TRUE(CredentialService::add(other.toStdString(), otherKey, credential, failure, BackupTriggerMode::Generational, &otherIdentity));
+        EXPECT_TRUE(CredentialService::update(other.toStdString(), otherKey, credential, failure, BackupTriggerMode::Generational, &otherIdentity));
+        EXPECT_TRUE(CredentialService::remove(other.toStdString(), otherKey, credential.id, failure, BackupTriggerMode::Generational, &otherIdentity));
         exercised = true; job->cancel();
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return o.terminated; }, 15000)); EXPECT_TRUE(exercised);
@@ -4244,12 +4719,11 @@ TEST_F(MainWindowEditorLockTest, RestoreReservationDoesNotBlockBusinessOperation
 TEST_F(MainWindowEditorLockTest, ReplacementAuthorizationFollowsRealCleanupAndNativeInvalidation)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error;
-    ASSERT_TRUE(VaultPreferencesStore().list(records, error)); ASSERT_EQ(records.size(), 1);
+    QString error;
     const auto oldLease = window->acquireLease();
     std::optional<VaultReplacementAuthorization> authority;
     bool complete = false;
-    window->requestReplacementAuthorization(records[0].localId,
+    window->requestReadableReplacementForTest(vaultPath,
         [&](VaultReplacementAuthorization value, QString failure) {
             error = failure;
             expectLockedAfterRefresh(); expectNativeAccessDenied(oldLease);
@@ -4267,10 +4741,10 @@ TEST_F(MainWindowEditorLockTest, ReplacementAuthorizationFollowsRealCleanupAndNa
 TEST_F(MainWindowEditorLockTest, ReplacementRefusesOpenEditorWithoutDiscardingUnsavedFields)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
+    QString error;
     runEditor(false, [&](QDialog& editor) {
         bool refused = false;
-        window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString e) {
+        window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString e) {
             refused = !a.valid(error) && !e.isEmpty();
         });
         EXPECT_TRUE(refused); EXPECT_TRUE(window->acquireLease().unlocked);
@@ -4282,11 +4756,11 @@ TEST_F(MainWindowEditorLockTest, ReplacementRefusesOpenEditorWithoutDiscardingUn
 TEST_F(MainWindowEditorLockTest, ReplacementRefusesBusyReservationWithoutBlockingOrLockingSession)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
+    QString error;
     passwall::storage::VaultOperationGuard access; std::string failure;
     ASSERT_TRUE(access.tryAccess(vaultPath.toStdString(), failure));
     bool complete = false;
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
         complete = true; EXPECT_FALSE(a.valid(error));
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return complete; })); EXPECT_TRUE(window->acquireLease().unlocked);
@@ -4296,10 +4770,9 @@ TEST_F(MainWindowEditorLockTest, ReplacementDoesNotLockAnUnrelatedActiveVault)
     using namespace passwall::services;
     const auto other = testDirectory->filePath("other-principal.pwdb");
     ASSERT_TRUE(QFile::copy(vaultPath, other));
-    VaultRegistration record; QString error;
-    ASSERT_EQ(VaultPreferencesStore().recognizeOrRegister(other, record, error), VaultRecognition::Registered);
+    QString error;
     const auto lease = window->acquireLease(); bool complete = false;
-    window->requestReplacementAuthorization(record.localId, [&](VaultReplacementAuthorization a, QString failure) {
+    window->requestReadableReplacementForTest(other, [&](VaultReplacementAuthorization a, QString failure) {
         complete = true; EXPECT_FALSE(a.valid(error)); EXPECT_FALSE(failure.isEmpty());
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return complete; })); EXPECT_TRUE(window->isLeaseCurrent(lease));
@@ -4307,7 +4780,7 @@ TEST_F(MainWindowEditorLockTest, ReplacementDoesNotLockAnUnrelatedActiveVault)
 TEST_F(MainWindowEditorLockTest, ReplacementBlocksReentrantAuthenticationBeforeAcknowledgement)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
+    QString error;
     bool attempted = false, complete = false;
     QObject observer;
     QObject::connect(window.get(), &MainWindow::vaultSessionInvalidated, &observer, [&] {
@@ -4315,7 +4788,7 @@ TEST_F(MainWindowEditorLockTest, ReplacementBlocksReentrantAuthenticationBeforeA
         attempted = true; unlock(); EXPECT_FALSE(window->acquireLease().unlocked);
     });
     std::optional<VaultReplacementAuthorization> authority;
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
         authority.emplace(std::move(a)); complete = true;
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return complete; }));
@@ -4325,9 +4798,9 @@ TEST_F(MainWindowEditorLockTest, ReplacementBlocksReentrantAuthenticationBeforeA
 TEST_F(MainWindowEditorLockTest, ReplacementSecurityLockRevokesIssuedAuthorityWithoutRestoringSession)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
+    QString error;
     std::optional<VaultReplacementAuthorization> authority;
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
         authority.emplace(std::move(a));
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return authority.has_value(); }));
@@ -4335,19 +4808,19 @@ TEST_F(MainWindowEditorLockTest, ReplacementSecurityLockRevokesIssuedAuthorityWi
     window->requestExternalLock([&](bool value) { cleaned = value; });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return cleaned; }));
     EXPECT_FALSE(authority->valid(error));
-    EXPECT_EQ(VaultPreferencesStore().recoveryAccess(vaultPath, error), VaultRecoveryAccess::RecoveryRequired);
+    EXPECT_TRUE(passwall::tests::registryAbsent(VaultPreferencesStore().fileName()));
     EXPECT_FALSE(window->acquireLease().unlocked);
 }
 TEST_F(MainWindowEditorLockTest, ReplacementReentrantSecurityLockPreventsIssuance)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
+    QString error;
     QObject observer; bool requested = false, complete = false, valid = true;
     QObject::connect(window.get(), &MainWindow::vaultSessionInvalidated, &observer, [&] {
         if (requested) return; requested = true;
         window->requestExternalLock([](bool) {});
     });
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
         valid = a.valid(error); complete = true;
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return complete; }));
@@ -4360,23 +4833,23 @@ TEST_F(MainWindowEditorLockTest, ReplacementFreshLifecycleFailureRevokesWithoutW
     window->setLifecycleProtectionValidator([healthy] { return *healthy; }, [] {});
     window->setLifecycleProtectionAvailable(true);
     runBounded([&] { unlock(); });
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
+    QString error;
     std::optional<VaultReplacementAuthorization> authority;
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
         authority.emplace(std::move(a));
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return authority.has_value(); }));
     ASSERT_TRUE(authority->valid(error));
     *healthy = false; // No timer/event-loop turn between failure and validation.
     EXPECT_FALSE(authority->valid(error)); EXPECT_FALSE(window->acquireLease().unlocked);
-    EXPECT_EQ(VaultPreferencesStore().recoveryAccess(vaultPath, error), VaultRecoveryAccess::RecoveryRequired);
+    EXPECT_TRUE(passwall::tests::registryAbsent(VaultPreferencesStore().fileName()));
 }
 TEST_F(MainWindowEditorLockTest, ReplacementWindowDestructionCannotAcknowledgeOrKeepReservation)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
+    QString error;
     bool complete = false;
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
         complete = true; EXPECT_FALSE(a.valid(error));
     });
     window.reset(); ASSERT_TRUE(passwall::tests::waitFor([&] { return complete; })); QApplication::processEvents();
@@ -4386,31 +4859,42 @@ TEST_F(MainWindowEditorLockTest, ReplacementWindowDestructionCannotAcknowledgeOr
 TEST_F(MainWindowEditorLockTest, ReplacementRepeatedRequestCannotIssueSecondAuthority)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
+    QString error;
     bool first = false, second = false; std::optional<VaultReplacementAuthorization> authority;
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    QString firstError;
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString failure) {
+        firstError = failure;
         authority.emplace(std::move(a)); first = true;
     });
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
-        second = true; EXPECT_FALSE(a.valid(error));
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString failure) {
+        second = true; EXPECT_FALSE(a.valid(error)); EXPECT_FALSE(failure.isEmpty());
     });
     EXPECT_TRUE(second); ASSERT_TRUE(passwall::tests::waitFor([&] { return first; }));
-    EXPECT_TRUE(authority->valid(error));
+    ASSERT_TRUE(authority.has_value());
+    error.clear();
+    ASSERT_TRUE(authority->valid(error)) << firstError.toStdString() << " / " << error.toStdString();
+    // Reentry must also be refused once the first authority is acknowledged.
+    bool third = false;
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString failure) {
+        third = true; EXPECT_FALSE(a.valid(error)); EXPECT_FALSE(failure.isEmpty());
+    });
+    EXPECT_TRUE(third);
+    error.clear();
+    EXPECT_TRUE(authority->valid(error)) << error.toStdString();
 }
 TEST_F(MainWindowEditorLockTest, ReplacementInconsistentCleanupDoesNotIssueAuthority)
 {
     using namespace passwall::services;
-    QVector<VaultRegistration> records; QString error; ASSERT_TRUE(VaultPreferencesStore().list(records, error));
+    QString error;
     QObject observer;
     QObject::connect(window->findChild<QStackedWidget*>("stackedWidget"), &QStackedWidget::currentChanged,
         &observer, [&] { window->findChild<QLineEdit*>("unlockPasswordEdit")->setText("fictitious-residual"); });
     bool complete = false;
-    window->requestReplacementAuthorization(records[0].localId, [&](VaultReplacementAuthorization a, QString) {
+    window->requestReadableReplacementForTest(vaultPath, [&](VaultReplacementAuthorization a, QString) {
         EXPECT_FALSE(a.valid(error)); complete = true;
     });
     ASSERT_TRUE(passwall::tests::waitFor([&] { return complete; }));
-    QVector<VaultRegistration> after; ASSERT_TRUE(VaultPreferencesStore().list(after, error));
-    EXPECT_FALSE(after[0].replacement);
+    EXPECT_TRUE(passwall::tests::registryAbsent(VaultPreferencesStore().fileName()));
 }
 TEST_F(MainWindowEditorLockTest, ExternalLockDbusAcknowledgesCompleteCleanupAndInvalidatesOldLease)
 {
@@ -4729,7 +5213,7 @@ TEST_F(MainWindowEditorLockTest, ExternalLockCompletionMayDestroyTheWindowWithou
 
 TEST_F(MainWindowEditorLockTest, LinuxLifecycleStartsFailClosed)
 {
-    window = MainWindow::createForHistoricalTests(); // no injected readiness
+    window = MainWindow::createForGenerationalTests(); // no injected readiness
     EXPECT_FALSE(window->acquireLease().unlocked);
     EXPECT_FALSE(window->findChild<QPushButton*>(
         QStringLiteral("unlockVaultButton"))->isEnabled());
@@ -4741,7 +5225,7 @@ TEST_F(MainWindowEditorLockTest, LinuxLifecycleStartsFailClosed)
 
 TEST_F(MainWindowEditorLockTest, LinuxLifecycleCachedReadyAloneCannotUnlock)
 {
-    window = MainWindow::createForHistoricalTests();
+    window = MainWindow::createForGenerationalTests();
     window->setLifecycleProtectionAvailable(true); // deliberately no validator
     runBounded([&] { unlock(); });
     expectLockedAfterRefresh();
@@ -4915,24 +5399,21 @@ TEST_F(MainWindowEditorLockTest, LinuxLifecyclePeerBreakAtResponseBoundaryDiscar
         {QStringLiteral("url"), QStringLiteral("https://example.test")}
     };
     state->checks = 0;
-    auto baseline = window->handleNativeRequest(request);
+    auto baseline = window->handleNativeRequest(passwall::test::nativeRequest(request));
     ASSERT_TRUE(baseline.hasPayload());
-    const auto view = baseline.payloadView();
-    const std::string_view bytes(reinterpret_cast<const char*>(view.data()), view.size());
-    ASSERT_TRUE(bytes.find("\"password\":") != std::string_view::npos);
+    const auto baselineObject = passwall::test::nativeResponse(baseline);
+    ASSERT_TRUE(baselineObject.contains(QStringLiteral("password")));
     baseline.wipePayload();
     ASSERT_GT(state->checks, 1);
     state->breakAt = state->checks; // final GUI check AFTER processor response
     state->checks = 0;
-    auto rejected = window->handleNativeRequest(request);
+    auto rejected = window->handleNativeRequest(passwall::test::nativeRequest(request));
     ASSERT_GE(state->checks, state->breakAt);
     EXPECT_FALSE(monitor->protectionAvailable());
     EXPECT_FALSE(window->isLeaseCurrent(old));
     EXPECT_FALSE(rejected.hasSessionGeneration());
-    const auto rejectedView = rejected.payloadView();
-    ASSERT_FALSE(rejectedView.empty());
-    const auto object = QJsonDocument::fromJson(QByteArray::fromRawData(
-        reinterpret_cast<const char*>(rejectedView.data()), rejectedView.size())).object();
+    ASSERT_TRUE(rejected.hasPayload());
+    const auto object = passwall::test::nativeResponse(rejected);
     EXPECT_FALSE(object.value(QStringLiteral("ok")).toBool());
     EXPECT_FALSE(object.contains(QStringLiteral("password")));
     EXPECT_FALSE(object.contains(QStringLiteral("notes")));
@@ -5069,9 +5550,10 @@ TEST_F(MainWindowEditorLockTest, LinuxLifecycleLocksInsideRefreshErrorAfterDisab
     passwall::tests::FakeLogin1Backend* backend;
     auto monitor = attachMonitor(backend);
     establishProtection(*backend);
-    corruptEntryCiphertext();
     bool checked = false;
     QObject observer;
+    passwall::storage::VaultOperationGuard reservation;
+    blockRefreshAfterAdmission(observer, reservation);
     duringRefreshError(observer, [&](QMessageBox&) {
         checked = true;
         emit backend->prepareForShutdown(true);
@@ -5255,6 +5737,289 @@ TEST_F(MainWindowEditorLockTest, ClipboardPublicationCannotOutliveAReentrantLock
     expectStoredEntry();
 }
 
+// Clipboard tests use the in-process offscreen backend and fictitious values.
+// They do not prove compositor behaviour or external clipboard-manager policy.
+static QByteArray clipboardPublicationToken()
+{
+    const auto* mime = QApplication::clipboard()->mimeData();
+    return mime ? mime->data(QStringLiteral("application/x-passwall-clipboard-token")) : QByteArray{};
+}
+static void expectSensitiveClipboard(const QString& expected)
+{
+    auto* clipboard = QApplication::clipboard();
+    const auto* mime = clipboard->mimeData();
+    ASSERT_NE(mime, nullptr);
+    EXPECT_TRUE(mime->hasText());
+    EXPECT_EQ(mime->data(QStringLiteral("x-kde-passwordManagerHint")), QByteArrayLiteral("secret"));
+    EXPECT_EQ(clipboardPublicationToken().size(), 32);
+    EXPECT_EQ(clipboard->text(), expected);
+    EXPECT_EQ(mime->data(QStringLiteral("text/plain")), expected.toUtf8());
+}
+static void waitClipboardEvents(int milliseconds)
+{
+    if (milliseconds <= 0) return;
+    QEventLoop loop;
+    QTimer::singleShot(milliseconds, Qt::PreciseTimer, &loop, &QEventLoop::quit);
+    loop.exec();
+}
+#ifdef Q_OS_LINUX
+static long clipboardLockedKiB()
+{
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("VmLck:", 0) != 0) continue;
+        std::istringstream value(line.substr(6));
+        long kib = -1;
+        if (value >> kib) return kib;
+        break;
+    }
+    return -1;
+}
+#endif
+static void clipboardKey(QWidget* field, int key)
+{
+    QKeyEvent event(QEvent::KeyPress, key, Qt::ControlModifier);
+    QApplication::sendEvent(field, &event);
+}
+TEST_F(MainWindowEditorLockTest, ClipboardPrimarySafeWidgetsInstalledInEverySensitiveMainAndEditorField)
+{
+    using passwall::gui::detail::PrimarySafeLineEdit;
+    using passwall::gui::detail::PrimarySafeTextEdit;
+    for (const auto* name : {"createPasswordEdit", "confirmPasswordEdit", "unlockPasswordEdit", "credentialSearchEdit"}) {
+        auto* field = window->findChild<QLineEdit*>(QString::fromLatin1(name));
+        ASSERT_NE(field, nullptr);
+        EXPECT_NE(dynamic_cast<PrimarySafeLineEdit*>(field), nullptr) << name;
+    }
+    runEditor(false, [&](QDialog& editor) {
+        for (const auto* name : {"credentialTitleEdit", "credentialUrlEdit", "credentialUsernameEdit", "credentialPasswordEdit"}) {
+            auto* field = editor.findChild<QLineEdit*>(QString::fromLatin1(name));
+            ASSERT_NE(field, nullptr);
+            EXPECT_NE(dynamic_cast<PrimarySafeLineEdit*>(field), nullptr) << name;
+            clipboardKey(field, Qt::Key_A);
+            if (!field->text().isEmpty()) EXPECT_TRUE(field->hasSelectedText());
+        }
+        auto* notes = editor.findChild<QTextEdit*>(QStringLiteral("credentialNotesEdit"));
+        ASSERT_NE(notes, nullptr);
+        EXPECT_NE(dynamic_cast<PrimarySafeTextEdit*>(notes), nullptr);
+        notes->setPlainText(QStringLiteral("note-fictive-\u00e9"));
+        clipboardKey(notes, Qt::Key_A);
+        EXPECT_TRUE(notes->textCursor().hasSelection());
+        lock();
+        expectFieldsEmpty(editor);
+    });
+    expectStoredEntry();
+}
+TEST_F(MainWindowEditorLockTest, ClipboardMarkedUnicodeOffersUseNewTokensAndRevokeOnLock)
+{
+    auto* clipboard = QApplication::clipboard();
+    runEditor(false, [&](QDialog& editor) {
+        auto* password = editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"));
+        auto* copyPassword = editor.findChild<QPushButton*>(QStringLiteral("credentialCopyPasswordButton"));
+        auto* copyUsername = editor.findChild<QPushButton*>(QStringLiteral("credentialCopyUsernameButton"));
+        ASSERT_NE(password, nullptr); ASSERT_NE(copyPassword, nullptr); ASSERT_NE(copyUsername, nullptr);
+        const QString fictitious = QStringLiteral("\ufefffictif-é-\U0001f512");
+        password->setText(fictitious);
+        ASSERT_EQ(password->echoMode(), QLineEdit::Password);
+        copyPassword->click();
+        expectSensitiveClipboard(fictitious);
+        const auto first = clipboardPublicationToken();
+        copyPassword->click();
+        expectSensitiveClipboard(fictitious);
+        EXPECT_NE(clipboardPublicationToken(), first);
+        copyUsername->click();
+        expectSensitiveClipboard(QStringLiteral("utilisateur-fictif"));
+        const auto* localOffer = clipboard->mimeData();
+        ASSERT_NE(localOffer, nullptr);
+        lock();
+        // Revocation does not replace the global offer. No secret remains
+        // retrievable from the original MIME object even if Qt still holds it.
+        ASSERT_EQ(clipboard->mimeData(), localOffer);
+        EXPECT_FALSE(localOffer->hasText());
+        EXPECT_TRUE(localOffer->data(QStringLiteral("text/plain")).isEmpty());
+        EXPECT_TRUE(clipboard->text().isEmpty());
+        EXPECT_FALSE(window->acquireLease().unlocked);
+        expectFieldsEmpty(editor);
+    });
+    expectStoredEntry();
+}
+TEST_F(MainWindowEditorLockTest, ClipboardLockPreservesForeignOfferEvenWithIdenticalTextAndToken)
+{
+    auto* clipboard = QApplication::clipboard();
+    runEditor(false, [&](QDialog& editor) {
+        editor.findChild<QPushButton*>(QStringLiteral("credentialCopyPasswordButton"))->click();
+        expectSensitiveClipboard(QStringLiteral("fictitious-password-initial"));
+        // Deliberately replay both public markers and the identical text in a
+        // distinct MIME object. Ownership must not be inferred from equality.
+        auto* replacement = new QMimeData;
+        replacement->setText(QStringLiteral("fictitious-password-initial"));
+        replacement->setData(QStringLiteral("x-kde-passwordManagerHint"), QByteArrayLiteral("secret"));
+        replacement->setData(QStringLiteral("application/x-passwall-clipboard-token"), clipboardPublicationToken());
+        clipboard->setMimeData(replacement);
+        lock();
+        ASSERT_EQ(clipboard->mimeData(), replacement);
+        EXPECT_EQ(clipboard->text(), QStringLiteral("fictitious-password-initial"));
+        expectFieldsEmpty(editor);
+    });
+    clipboard->clear(); // Test-owned offscreen data only.
+}
+TEST_F(MainWindowEditorLockTest, ClipboardExpiryRevokesCurrentOfferButNotNewerPublication)
+{
+    auto* clipboard = QApplication::clipboard();
+    QByteArray secondToken;
+    QElapsedTimer first, second;
+    runEditor(false, [&](QDialog& editor) {
+        auto* copy = editor.findChild<QPushButton*>(QStringLiteral("credentialCopyPasswordButton"));
+        auto* password = editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"));
+        ASSERT_NE(copy, nullptr); ASSERT_NE(password, nullptr);
+        copy->click();
+        first.start();
+        const auto firstToken = clipboardPublicationToken();
+        ASSERT_EQ(firstToken.size(), 32);
+        waitClipboardEvents(2000);
+        password->setText(QStringLiteral("fictitious-newer-copy"));
+        copy->click();
+        second.start();
+        secondToken = clipboardPublicationToken();
+        ASSERT_NE(secondToken, firstToken);
+        editor.reject();
+    });
+    ASSERT_TRUE(first.isValid()); ASSERT_TRUE(second.isValid());
+    expectSensitiveClipboard(QStringLiteral("fictitious-newer-copy"));
+    waitClipboardEvents(static_cast<int>(30'300 - first.elapsed()));
+    EXPECT_EQ(clipboardPublicationToken(), secondToken);
+    expectSensitiveClipboard(QStringLiteral("fictitious-newer-copy"));
+#ifdef Q_OS_LINUX
+    const auto lockedWithOffer = clipboardLockedKiB();
+    ASSERT_GE(lockedWithOffer, 0);
+#endif
+    waitClipboardEvents(static_cast<int>(30'500 - second.elapsed()));
+#ifdef Q_OS_LINUX
+    // Check release before a read could lazily revoke an expired offer.
+    const auto lockedAfterExpiry = clipboardLockedKiB();
+    ASSERT_GE(lockedAfterExpiry, 0);
+    EXPECT_LT(lockedAfterExpiry, lockedWithOffer);
+#endif
+    EXPECT_TRUE(clipboard->text().isEmpty());
+    ASSERT_NE(clipboard->mimeData(), nullptr);
+    EXPECT_FALSE(clipboard->mimeData()->hasText());
+    EXPECT_TRUE(window->acquireLease().unlocked);
+}
+TEST_F(MainWindowEditorLockTest, ClipboardExpiryDoesNotEraseForeignReplacement)
+{
+    auto* clipboard = QApplication::clipboard();
+    runEditor(false, [&](QDialog& editor) {
+        editor.findChild<QPushButton*>(QStringLiteral("credentialCopyPasswordButton"))->click();
+        expectSensitiveClipboard(QStringLiteral("fictitious-password-initial"));
+        editor.reject();
+    });
+    clipboard->setText(QStringLiteral("fictitious-password-initial"));
+    const auto* replacement = clipboard->mimeData();
+    waitClipboardEvents(30'500);
+    ASSERT_EQ(clipboard->mimeData(), replacement);
+    EXPECT_EQ(clipboard->text(), QStringLiteral("fictitious-password-initial"));
+    clipboard->clear();
+}
+TEST_F(MainWindowEditorLockTest, ClipboardExplicitShortcutsAndContextMenuUseProtectedOffer)
+{
+    auto* clipboard = QApplication::clipboard();
+    clipboard->setText(QStringLiteral("unrelated-fictitious-text"));
+    runEditor(false, [&](QDialog& editor) {
+        auto* password = editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"));
+        auto* title = editor.findChild<QLineEdit*>(QStringLiteral("credentialTitleEdit"));
+        auto* notes = editor.findChild<QTextEdit*>(QStringLiteral("credentialNotesEdit"));
+        ASSERT_NE(password, nullptr); ASSERT_NE(title, nullptr); ASSERT_NE(notes, nullptr);
+        password->selectAll();
+        clipboardKey(password, Qt::Key_C);
+        EXPECT_EQ(clipboard->text(), QStringLiteral("unrelated-fictitious-text"));
+        password->setEchoMode(QLineEdit::Normal);
+        password->selectAll();
+        clipboardKey(password, Qt::Key_C);
+        expectSensitiveClipboard(QStringLiteral("fictitious-password-initial"));
+        notes->setPlainText(QStringLiteral("note-fictive-é\nseconde-ligne"));
+        notes->selectAll();
+        clipboardKey(notes, Qt::Key_C);
+        expectSensitiveClipboard(QStringLiteral("note-fictive-é\nseconde-ligne"));
+        title->selectAll();
+        const QPoint local(1, 1);
+        QContextMenuEvent menuEvent(QContextMenuEvent::Mouse, local, title->mapToGlobal(local));
+        QApplication::sendEvent(title, &menuEvent);
+        auto* menu = title->findChild<QMenu*>(QStringLiteral("sensitiveClipboardMenu"));
+        ASSERT_NE(menu, nullptr);
+        auto* action = menu->findChild<QAction*>(QStringLiteral("sensitiveCopyAction"));
+        ASSERT_NE(action, nullptr); ASSERT_TRUE(action->isEnabled());
+        action->trigger();
+        expectSensitiveClipboard(QStringLiteral("Compte fictif"));
+        menu->hide();
+        title->selectAll();
+        clipboardKey(title, Qt::Key_X);
+        expectSensitiveClipboard(QStringLiteral("Compte fictif"));
+        EXPECT_TRUE(title->text().isEmpty());
+        lock();
+        EXPECT_TRUE(clipboard->text().isEmpty());
+    });
+    expectStoredEntry();
+}
+TEST_F(MainWindowEditorLockTest, ClipboardReentrantReplacementIsNotErasedOrCutFromEditor)
+{
+    auto* clipboard = QApplication::clipboard();
+    runEditor(false, [&](QDialog& editor) {
+        auto* title = editor.findChild<QLineEdit*>(QStringLiteral("credentialTitleEdit"));
+        ASSERT_NE(title, nullptr);
+        title->selectAll();
+        bool replaced = false;
+        const auto connection = QObject::connect(clipboard, &QClipboard::dataChanged, &editor, [&] {
+            if (std::exchange(replaced, true)) return;
+            clipboard->setText(QStringLiteral("foreign-during-publication"));
+        });
+        const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
+        clipboardKey(title, Qt::Key_X);
+        EXPECT_TRUE(replaced);
+        EXPECT_EQ(title->text(), QStringLiteral("Compte fictif"));
+        EXPECT_EQ(clipboard->text(), QStringLiteral("foreign-during-publication"));
+        lock();
+        EXPECT_EQ(clipboard->text(), QStringLiteral("foreign-during-publication"));
+    });
+    clipboard->clear();
+}
+#ifdef Q_OS_LINUX
+TEST_F(MainWindowEditorLockTest, ClipboardMemlockRefusalPreservesForeignValueAndDraft)
+{
+    auto* clipboard = QApplication::clipboard();
+    clipboard->setText(QStringLiteral("prior-fictitious-clipboard"));
+    runEditor(false, [&](QDialog& editor) {
+        auto* title = editor.findChild<QLineEdit*>(QStringLiteral("credentialTitleEdit"));
+        ASSERT_NE(title, nullptr);
+        title->selectAll();
+        struct rlimit original{};
+        ASSERT_EQ(getrlimit(RLIMIT_MEMLOCK, &original), 0);
+        auto restricted = original;
+        restricted.rlim_cur = 0;
+        ASSERT_EQ(setrlimit(RLIMIT_MEMLOCK, &restricted), 0);
+        const auto restoreLimit = qScopeGuard([&] { EXPECT_EQ(setrlimit(RLIMIT_MEMLOCK, &original), 0); });
+        bool warned = false;
+        QObject warningLifetime;
+        QTimer::singleShot(0, &warningLifetime, [&] {
+            auto* warning = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (!warning) warning = title->findChild<QMessageBox*>();
+            if (warning) {
+                warned = true;
+                warning->accept();
+            }
+        });
+        clipboardKey(title, Qt::Key_X);
+        EXPECT_TRUE(warned);
+        EXPECT_EQ(title->text(), QStringLiteral("Compte fictif"));
+        EXPECT_EQ(clipboard->text(), QStringLiteral("prior-fictitious-clipboard"));
+        EXPECT_TRUE(clipboardPublicationToken().isEmpty());
+        EXPECT_TRUE(window->acquireLease().unlocked);
+        editor.reject();
+    });
+    clipboard->clear();
+    expectStoredEntry();
+}
+#endif
+
 TEST_F(MainWindowEditorLockTest, InvalidatedEditorIgnoresLateCopyAndGenerateSignals)
 {
     runEditor(false, [&](QDialog& editor) {
@@ -5313,6 +6078,109 @@ TEST_F(MainWindowEditorLockTest, NormalAdditionStillSavesAnEntry)
     expectEntryCount(2);
 }
 
+#if defined(Q_OS_LINUX) && defined(PASSWALL_GUI_TESTING)
+TEST_F(MainWindowEditorLockTest, GenerationalGuiAdditionUsesAuthenticatedPhysicalIdentity)
+{
+    ASSERT_NO_FATAL_FAILURE(restartWithGenerationalCoordinator());
+    runEditor(true, [&](QDialog& editor) {
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialTitleEdit"))->setText(
+            QStringLiteral("Nouvelle entree fictive"));
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialUsernameEdit"))->setText(
+            QStringLiteral("utilisateur-fictif"));
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"))->setText(
+            QStringLiteral("fictitious-new-password"));
+        editor.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    expectEntryCount(2);
+    auto* coordinator = window->findChild<passwall::services::AutomaticBackupCoordinator*>(
+        QStringLiteral("automaticBackupCoordinator"));
+    ASSERT_NE(coordinator, nullptr);
+    EXPECT_EQ(coordinator->mutationGeneration(), 1U);
+}
+
+TEST_F(MainWindowEditorLockTest, GenerationalGuiCommitAfterMovingClosedVault)
+{
+    ASSERT_NO_FATAL_FAILURE(restartWithGenerationalCoordinator());
+    const auto previous = vaultPath;
+    lock();
+    ASSERT_FALSE(window->acquireLease().unlocked);
+    vaultPath = testDirectory->filePath(QStringLiteral("moved-registered.pwdb"));
+    ASSERT_TRUE(QFile::rename(previous, vaultPath));
+    runBounded([&] { unlock(); });
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    EXPECT_EQ(window->findChild<QMessageBox*>(QStringLiteral("vaultRegistrationWarning")), nullptr);
+    auto* coordinator = window->findChild<passwall::services::AutomaticBackupCoordinator*>(
+        QStringLiteral("automaticBackupCoordinator"));
+    ASSERT_NE(coordinator, nullptr);
+    EXPECT_EQ(coordinator->mutationGeneration(), 0U);
+    runEditor(true, [&](QDialog& editor) {
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialTitleEdit"))->setText(
+            QStringLiteral("Entree fictive apres deplacement"));
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialUsernameEdit"))->setText(
+            QStringLiteral("utilisateur-fictif"));
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"))->setText(
+            QStringLiteral("fictitious-new-password"));
+        editor.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    expectEntryCount(2);
+    EXPECT_FALSE(QFileInfo::exists(previous));
+    EXPECT_EQ(coordinator->mutationGeneration(), 1U);
+    EXPECT_TRUE(coordinator->modificationGroupingPending());
+}
+
+TEST_F(MainWindowEditorLockTest, GenerationalGuiAdditionRejectsSubstitutedSameLineageWithoutRegistration)
+{
+    ASSERT_NO_FATAL_FAILURE(restartWithGenerationalCoordinator());
+    const auto retained = testDirectory->filePath(QStringLiteral("retained-original.pwdb"));
+    ASSERT_TRUE(QFile::rename(vaultPath, retained));
+    ASSERT_TRUE(QFile::copy(retained, vaultPath));
+    // Fixture only, with no restoration intent or receipt. The session must
+    // not derive its authority from the existence of an ordinary inscription.
+    QSettings settings("PassWall", "PassWall");
+    settings.remove("vaultRegistry/data");
+    settings.sync();
+    ASSERT_EQ(settings.status(), QSettings::NoError);
+    QFile beforeFile(vaultPath);
+    ASSERT_TRUE(beforeFile.open(QIODevice::ReadOnly));
+    const auto before = beforeFile.readAll();
+    beforeFile.close();
+    bool refused = false;
+    QTimer dismiss;
+    QObject::connect(&dismiss, &QTimer::timeout, window.get(), [&] {
+        for (auto* notice : window->findChildren<QMessageBox*>()) {
+            if (!notice->isVisible() || !notice->isModal()) continue;
+            EXPECT_TRUE(notice->text().contains(QStringLiteral("session authentifiée")))
+                << notice->text().toStdString();
+            refused = true;
+            notice->accept();
+        }
+    });
+    dismiss.start(5);
+    runEditor(true, [&](QDialog& editor) {
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialTitleEdit"))->setText(
+            QStringLiteral("Entree fictive refusee"));
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialUsernameEdit"))->setText(
+            QStringLiteral("utilisateur-fictif"));
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"))->setText(
+            QStringLiteral("fictitious-new-password"));
+        editor.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    dismiss.stop();
+    EXPECT_TRUE(refused);
+    auto* coordinator = window->findChild<passwall::services::AutomaticBackupCoordinator*>(
+        QStringLiteral("automaticBackupCoordinator"));
+    ASSERT_NE(coordinator, nullptr);
+    EXPECT_EQ(coordinator->mutationGeneration(), 0U);
+    EXPECT_FALSE(coordinator->modificationGroupingPending());
+    ASSERT_TRUE(beforeFile.open(QIODevice::ReadOnly));
+    EXPECT_EQ(beforeFile.readAll(), before);
+    beforeFile.close();
+    QFile retainedFile(retained);
+    ASSERT_TRUE(retainedFile.open(QIODevice::ReadOnly));
+    EXPECT_EQ(retainedFile.readAll(), before);
+}
+#endif
+
 TEST_F(MainWindowEditorLockTest, CancelledAdditionDoesNotCreateAnEntry)
 {
     runEditor(true, [&](QDialog& editor) { editor.reject(); });
@@ -5347,6 +6215,52 @@ TEST_F(MainWindowEditorLockTest, RequiredFieldsRejectInvalidEditsAndAllowRetry)
     });
     expectEntryCount(1);
     expectStoredEntry(true);
+}
+
+TEST_F(MainWindowEditorLockTest, R034EditorRejectsOverLimitPasswordAndAcceptsExactUnicodeLimit)
+{
+    const QString scalar = QStringLiteral("\U0001F511");
+    const QString password = scalar.repeated(256);
+    bool notificationSeen = false;
+    QTimer inspector;
+    inspector.setInterval(1);
+    QObject::connect(&inspector, &QTimer::timeout, window.get(), [&]() {
+        auto* warning = window->findChild<QMessageBox*>();
+        if (!warning || !warning->isVisible()) return;
+        notificationSeen = true;
+        EXPECT_TRUE(warning->text().contains(QStringLiteral("256")));
+        auto* editor = window->findChild<QDialog*>(QStringLiteral("credentialEditorDialog"));
+        EXPECT_NE(editor, nullptr);
+        if (editor) expectFieldsEmpty(*editor);
+        warning->accept();
+        inspector.stop();
+    });
+    inspector.start();
+    runEditor(false, [&](QDialog& editor) {
+        auto* field = editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"));
+        ASSERT_NE(field, nullptr);
+        field->setText(password + scalar);
+        EXPECT_EQ(field->text(), password + scalar); // not silently truncated
+        editor.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    inspector.stop();
+    EXPECT_TRUE(notificationSeen);
+    expectStoredEntry();
+    EXPECT_TRUE(window->acquireLease().unlocked);
+    runEditor(false, [&](QDialog& editor) {
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"))->setText(password);
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialTitleEdit"))->setText(scalar.repeated(50));
+        editor.findChild<QTextEdit*>(QStringLiteral("credentialNotesEdit"))->setPlainText(scalar.repeated(1024));
+        editor.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    expectEntryCount(1);
+    Credential loaded;
+    std::string error;
+    ASSERT_TRUE(CredentialService::get(vaultPath.toStdString(), verificationKey, entryId, loaded, error)) << error;
+    EXPECT_EQ(loaded.password, password.toUtf8().toStdString());
+    EXPECT_EQ(loaded.title, scalar.repeated(50).toUtf8().toStdString());
+    EXPECT_EQ(loaded.notes, scalar.repeated(1024).toUtf8().toStdString());
+    wipeCredential(loaded);
 }
 
 TEST_F(MainWindowEditorLockTest, RequiredFieldsPreserveSpacesInPasswordsAndMetadata)
@@ -5428,13 +6342,216 @@ TEST_F(MainWindowEditorLockTest, InactivityTimerIsAlsoArmedDuringVaultCreation)
     EXPECT_TRUE(inactivityTimer()->isActive());
 }
 
-TEST_F(MainWindowEditorLockTest, InactivityTimerRemainsActiveInsideRefreshErrorNotification)
+#ifdef Q_OS_LINUX
+TEST_F(MainWindowEditorLockTest, KeyProtectionFailureDuringNativeReadLocksAndClearsSession)
+{
+    const auto lease = window->acquireLease();
+    ASSERT_TRUE(lease.unlocked);
+    Credential loaded = makeCredential();
+    refuseNextKeyNoaccess = true;
+    const auto reset = qScopeGuard([] { refuseNextKeyNoaccess = false; });
+    EXPECT_EQ(window->loadCredential(lease, entryId, loaded),
+        passwall::native::VaultAccessResult::Locked);
+    EXPECT_FALSE(refuseNextKeyNoaccess);
+    EXPECT_TRUE(loaded.password.empty()); EXPECT_TRUE(loaded.username.empty());
+    EXPECT_FALSE(window->isLeaseCurrent(lease));
+    expectLockedAfterRefresh();
+    expectNativeAccessDenied(lease);
+    // A real, fresh authentication is still allowed after the failure.
+    runBounded([&] { unlock(); });
+    EXPECT_TRUE(window->acquireLease().unlocked);
+    EXPECT_FALSE(window->isLeaseCurrent(lease));
+}
+TEST_F(MainWindowEditorLockTest, KeyProtectionFailureDuringRefreshClearsGuiAndRevokesSession)
+{
+    lock();
+    QObject observer;
+    auto* pages = window->findChild<QStackedWidget*>(QStringLiteral("stackedWidget"));
+    ASSERT_NE(pages, nullptr);
+    bool admitted = false, warningSeen = false;
+    VaultLease revoked;
+    QObject::connect(pages, &QStackedWidget::currentChanged, &observer, [&](int) {
+        if (pages->currentWidget() != window->findChild<QWidget*>(QStringLiteral("pageVault"))) return;
+        revoked = window->acquireLease();
+        admitted = revoked.unlocked;
+        refuseNextKeyNoaccess = true; // Authentication has succeeded; fail the subsequent refresh.
+    });
+    const auto reset = qScopeGuard([] { refuseNextKeyNoaccess = false; });
+    duringRefreshError(observer, [&](QMessageBox& warning) {
+        warningSeen = true;
+        EXPECT_TRUE(warning.text().contains(QStringLiteral("protection de la clé")));
+        expectLockedAfterRefresh();
+        warning.accept();
+    });
+    runBounded([&] { unlock(); });
+    EXPECT_TRUE(admitted); EXPECT_TRUE(warningSeen);
+    EXPECT_FALSE(refuseNextKeyNoaccess);
+    EXPECT_FALSE(window->isLeaseCurrent(revoked));
+    expectLockedAfterRefresh();
+}
+TEST_F(MainWindowEditorLockTest, KeyProtectionFailureDuringAdditionLocksBeforeDiagnostic)
+{
+    const auto lease = window->acquireLease();
+    ASSERT_TRUE(lease.unlocked);
+    bool warningSeen = false;
+    QObject observer;
+    const auto reset = qScopeGuard([] { refuseNextKeyNoaccess = false; });
+    runEditor(true, [&](QDialog& editor) {
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialTitleEdit"))->setText(QStringLiteral("Fictitious addition"));
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialUsernameEdit"))->setText(QStringLiteral("Fictitious user"));
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"))->setText(QStringLiteral("Fictitious password"));
+        refuseNextKeyNoaccess = true;
+        duringRefreshError(observer, [&](QMessageBox& warning) {
+            warningSeen = true;
+            EXPECT_TRUE(warning.text().contains(QStringLiteral("protection de la clé")));
+            expectLockedAfterRefresh();
+            EXPECT_FALSE(window->isLeaseCurrent(lease));
+            warning.accept();
+        });
+        editor.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    EXPECT_TRUE(warningSeen); EXPECT_FALSE(refuseNextKeyNoaccess);
+    expectLockedAfterRefresh(); expectEntryCount(1); expectStoredEntry();
+}
+TEST_F(MainWindowEditorLockTest, KeyProtectionFailureDuringEditorReadLocksBeforeDiagnostic)
+{
+    const auto lease = window->acquireLease();
+    ASSERT_TRUE(lease.unlocked);
+    bool warningSeen = false;
+    QObject observer;
+    const auto reset = qScopeGuard([] { refuseNextKeyNoaccess = false; });
+    refuseNextKeyNoaccess = true;
+    duringRefreshError(observer, [&](QMessageBox& warning) {
+        warningSeen = true;
+        EXPECT_TRUE(warning.text().contains(QStringLiteral("protection de la clé")));
+        expectLockedAfterRefresh();
+        EXPECT_FALSE(window->isLeaseCurrent(lease));
+        EXPECT_EQ(window->findChild<QDialog*>(QStringLiteral("credentialEditorDialog")), nullptr);
+        warning.accept();
+    });
+    runBounded([&] { window->findChild<QPushButton*>(QStringLiteral("editCredentialButton"))->click(); });
+    EXPECT_TRUE(warningSeen); EXPECT_FALSE(refuseNextKeyNoaccess);
+    expectLockedAfterRefresh(); expectStoredEntry();
+}
+TEST_F(MainWindowEditorLockTest, KeyProtectionFailureDuringEditorUpdateLocksBeforeDiagnostic)
+{
+    const auto lease = window->acquireLease();
+    ASSERT_TRUE(lease.unlocked);
+    bool warningSeen = false;
+    QObject observer;
+    const auto reset = qScopeGuard([] { refuseNextKeyNoaccess = false; });
+    runEditor(false, [&](QDialog& editor) {
+        editor.findChild<QLineEdit*>(QStringLiteral("credentialPasswordEdit"))->setText(QStringLiteral("fictitious-edited-password"));
+        refuseNextKeyNoaccess = true;
+        duringRefreshError(observer, [&](QMessageBox& warning) {
+            warningSeen = true;
+            EXPECT_TRUE(warning.text().contains(QStringLiteral("protection de la clé")));
+            expectLockedAfterRefresh();
+            EXPECT_FALSE(window->isLeaseCurrent(lease));
+            warning.accept();
+        });
+        editor.findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+    });
+    EXPECT_TRUE(warningSeen); EXPECT_FALSE(refuseNextKeyNoaccess);
+    expectLockedAfterRefresh(); expectEntryCount(1); expectStoredEntry();
+}
+TEST_F(MainWindowEditorLockTest, KeyProtectionFailureDuringDeletionLocksBeforeDiagnostic)
+{
+    const auto lease = window->acquireLease();
+    ASSERT_TRUE(lease.unlocked);
+    bool warningSeen = false;
+    QObject observer;
+    const auto reset = qScopeGuard([] { refuseNextKeyNoaccess = false; });
+    duringRefreshError(observer, [&](QMessageBox& confirmation) {
+        ASSERT_NE(confirmation.button(QMessageBox::Yes), nullptr);
+        refuseNextKeyNoaccess = true;
+        duringRefreshError(observer, [&](QMessageBox& warning) {
+            warningSeen = true;
+            EXPECT_TRUE(warning.text().contains(QStringLiteral("protection de la clé")));
+            expectLockedAfterRefresh();
+            EXPECT_FALSE(window->isLeaseCurrent(lease));
+            warning.accept();
+        });
+        confirmation.button(QMessageBox::Yes)->click();
+    });
+    runBounded([&] { window->findChild<QPushButton*>(QStringLiteral("deleteCredentialButton"))->click(); });
+    EXPECT_TRUE(warningSeen); EXPECT_FALSE(refuseNextKeyNoaccess);
+    expectLockedAfterRefresh(); expectEntryCount(1); expectStoredEntry();
+}
+TEST_F(MainWindowEditorLockTest, KeyProtectionFailureAndRollbackExceptionLockBeforeDiagnostic)
+{
+    const auto lease = window->acquireLease();
+    ASSERT_TRUE(lease.unlocked);
+    bool warningSeen = false;
+    QObject observer;
+    const auto reset = qScopeGuard([] {
+        refuseNextKeyNoaccess = false;
+        interruptCredentialRollback = false;
+    });
+    duringRefreshError(observer, [&](QMessageBox& confirmation) {
+        ASSERT_NE(confirmation.button(QMessageBox::Yes), nullptr);
+        refuseNextKeyNoaccess = true;
+        interruptCredentialRollback = true;
+        duringRefreshError(observer, [&](QMessageBox& warning) {
+            warningSeen = true;
+            // No rollback proof was returned to the service: keep the
+            // conservative WriteUncertain outcome despite the real rollback.
+            EXPECT_TRUE(warning.text().contains(QStringLiteral("n'a pas pu être confirmé")));
+            expectLockedAfterRefresh();
+            EXPECT_FALSE(window->isLeaseCurrent(lease));
+            warning.accept();
+        });
+        confirmation.button(QMessageBox::Yes)->click();
+    });
+    runBounded([&] { window->findChild<QPushButton*>(QStringLiteral("deleteCredentialButton"))->click(); });
+    EXPECT_TRUE(warningSeen); EXPECT_FALSE(refuseNextKeyNoaccess);
+    EXPECT_FALSE(interruptCredentialRollback);
+    expectLockedAfterRefresh(); expectEntryCount(1); expectStoredEntry();
+}
+#endif
+
+TEST_F(MainWindowEditorLockTest, R033NativeReadOfTamperedEntryLocksCurrentSession)
+{
+    const auto lease = window->acquireLease();
+    ASSERT_TRUE(lease.unlocked);
+    corruptEntryCiphertext();
+    Credential loaded = makeCredential();
+    EXPECT_EQ(window->loadCredential(lease, entryId, loaded),
+        passwall::native::VaultAccessResult::Locked);
+    EXPECT_TRUE(loaded.password.empty());
+    EXPECT_TRUE(loaded.notes.empty());
+    EXPECT_FALSE(window->isLeaseCurrent(lease));
+    expectLockedAfterRefresh();
+#ifdef Q_OS_LINUX
+    expectNativeAccessDenied(lease);
+#endif
+    wipeCredential(loaded);
+}
+
+TEST_F(MainWindowEditorLockTest, R033RejectsTamperedVaultBeforeSessionAdmission)
 {
     restartLockedWindow();
     corruptEntryCiphertext();
+    QObject observer;
+    bool checked = false;
+    duringRefreshError(observer, [&](QMessageBox& warning) {
+        checked = true;
+        expectLockedAfterRefresh("pageUnlock");
+        warning.accept();
+    });
+    runBounded([&] { unlock(); });
+    EXPECT_TRUE(checked);
+    expectLockedAfterRefresh("pageUnlock");
+}
+
+TEST_F(MainWindowEditorLockTest, InactivityTimerRemainsActiveInsideRefreshErrorNotification)
+{
+    restartLockedWindow();
     bool checked = false;
     int activeTimerId = -1;
     QObject observer;
+    passwall::storage::VaultOperationGuard reservation;
+    blockRefreshAfterAdmission(observer, reservation);
     duringRefreshError(observer, [&](QMessageBox& warning) {
         checked = true;
         EXPECT_TRUE(window->acquireLease().unlocked);
@@ -5454,10 +6571,11 @@ TEST_F(MainWindowEditorLockTest, InactivityTimerRemainsActiveInsideRefreshErrorN
 TEST_F(MainWindowEditorLockTest, InactivityTimeoutInsideRefreshErrorDoesNotRearmAfterLock)
 {
     restartLockedWindow();
-    corruptEntryCiphertext();
     bool checked = false;
     int lockCount = 0;
     QObject observer;
+    passwall::storage::VaultOperationGuard reservation;
+    blockRefreshAfterAdmission(observer, reservation);
     QObject::connect(window.get(), &MainWindow::vaultSessionInvalidated,
                      &observer, [&]() { ++lockCount; });
     duringRefreshError(observer, [&](QMessageBox&) {
@@ -5479,9 +6597,10 @@ TEST_F(MainWindowEditorLockTest, InactivityTimeoutInsideRefreshErrorDoesNotRearm
 TEST_F(MainWindowEditorLockTest, InactivityManualLockInsideRefreshErrorDoesNotRearm)
 {
     restartLockedWindow();
-    corruptEntryCiphertext();
     bool checked = false;
     QObject observer;
+    passwall::storage::VaultOperationGuard reservation;
+    blockRefreshAfterAdmission(observer, reservation);
     duringRefreshError(observer, [&](QMessageBox&) {
         checked = true;
         EXPECT_TRUE(inactivityTimer()->isActive());
@@ -5522,7 +6641,8 @@ TEST_F(MainWindowEditorLockTest, InactivityNewSessionDuringRefreshIsNotOverwritt
     second.title = "Seconde entree fictive";
     std::string error;
     const bool added = CredentialService::add(
-        vaultPath.toStdString(), verificationKey, second, error);
+        vaultPath.toStdString(), verificationKey, second, error,
+        passwall::services::BackupTriggerMode::Generational, &fixtureIdentity);
     wipeCredential(second);
     ASSERT_TRUE(added);
     bool checked = false;
@@ -5542,7 +6662,8 @@ TEST_F(MainWindowEditorLockTest, InactivityNewSessionDuringRefreshIsNotOverwritt
         EXPECT_TRUE(found);
         updated.title = "Compte de la nouvelle session";
         const bool saved = CredentialService::update(
-            vaultPath.toStdString(), verificationKey, updated, error);
+            vaultPath.toStdString(), verificationKey, updated, error,
+            passwall::services::BackupTriggerMode::Generational, &fixtureIdentity);
         wipeCredential(updated);
         EXPECT_TRUE(saved);
         unlock();
@@ -5555,7 +6676,10 @@ TEST_F(MainWindowEditorLockTest, InactivityNewSessionDuringRefreshIsNotOverwritt
     EXPECT_TRUE(inactivityTimer()->isActive());
     EXPECT_EQ(list->count(), 2);
     std::vector<passwall::models::CredentialSummary> summaries;
-    EXPECT_EQ(window->copySummaries(current, summaries),
+    EXPECT_EQ(window->visitSummaries(current, [&](const passwall::models::CredentialSummaryView& view) {
+        passwall::models::CredentialSummary value; value.id = view.id; value.version = view.version;
+        value.assignFields({view.title, view.url, view.username}); summaries.push_back(std::move(value)); return true;
+    }),
               passwall::native::VaultAccessResult::Success);
     EXPECT_EQ(summaries.size(), 2U);
     bool foundNewTitle = false;
@@ -5573,7 +6697,6 @@ TEST_F(MainWindowEditorLockTest, InactivityNewSessionDuringRefreshIsNotOverwritt
 TEST_F(MainWindowEditorLockTest, InactivityLockDuringPageChangeSkipsTheRefresh)
 {
     restartLockedWindow();
-    corruptEntryCiphertext();
     bool checked = false;
     QObject observer;
     auto* pages = window->findChild<QStackedWidget*>(QStringLiteral("stackedWidget"));
@@ -5581,6 +6704,7 @@ TEST_F(MainWindowEditorLockTest, InactivityLockDuringPageChangeSkipsTheRefresh)
         if (!checked && pages->currentWidget() ==
                 window->findChild<QWidget*>(QStringLiteral("pageVault"))) {
             checked = true;
+            corruptEntryCiphertext();
             EXPECT_TRUE(inactivityTimer()->isActive());
             lock();
         }
@@ -5649,44 +6773,57 @@ TEST_F(MainWindowEditorLockTest, InactivityMigrationPersistenceFailureStillUsesO
     window.reset();
     QSettings settings("PassWall", "PassWall");
     settings.setValue("security/autoLockMinutes", 0); settings.sync();
-    QLockFile writer(settings.fileName() + ".registry-lock"); ASSERT_TRUE(writer.tryLock(0));
+    const auto path = settings.fileName();
+    const auto target = path + ".fixture-original";
+    ASSERT_TRUE(QFile::rename(path, target));
+    const auto before = encryptedBytes(target);
+    ASSERT_TRUE(QFile::link(target, path));
     newLockedWindow(); QApplication::processEvents();
     ASSERT_NE(migrationNotice(), nullptr); EXPECT_FALSE(migrationNotice()->isModal());
     EXPECT_TRUE(migrationNotice()->text().contains("Enregistrement impossible"));
     EXPECT_EQ(inactivityTimer()->interval(), 60'000);
-    EXPECT_EQ(settings.value("security/autoLockMinutes").toInt(), 0);
-    writer.unlock(); migrationNotice()->accept();
-    runBounded([&] { unlock(); });
-    EXPECT_TRUE(inactivityTimer()->isActive()); EXPECT_EQ(inactivityTimer()->interval(), 60'000);
+    EXPECT_TRUE(QFileInfo(path).isSymLink()); EXPECT_EQ(encryptedBytes(target), before);
+    ASSERT_TRUE(QFile::remove(path)); ASSERT_TRUE(QFile::rename(target, path));
+    migrationNotice()->accept();
     window.reset(); newLockedWindow(); QApplication::processEvents();
     ASSERT_NE(migrationNotice(), nullptr);
     EXPECT_FALSE(migrationNotice()->text().contains("Enregistrement impossible"));
     EXPECT_EQ(QSettings("PassWall", "PassWall").value("security/autoLockMinutes").toInt(), 1);
+    migrationNotice()->accept();
+    runBounded([&] { unlock(); });
+    EXPECT_TRUE(inactivityTimer()->isActive()); EXPECT_EQ(inactivityTimer()->interval(), 60'000);
 }
 
-TEST_F(MainWindowEditorLockTest, InactivityMigrationNeverRewritesAnInvalidVaultRegistry)
+TEST_F(MainWindowEditorLockTest, InactivityMigrationPreservesOpaqueInvalidRegistry)
 {
     window.reset();
+    const QByteArray opaque("invalid-registry");
     { QSettings settings("PassWall", "PassWall");
       settings.setValue("security/autoLockMinutes", 0);
-      settings.setValue("vaultRegistry/data", "invalid-registry"); settings.sync(); }
-    const auto path = QSettings("PassWall", "PassWall").fileName();
-    QFile file(path); ASSERT_TRUE(file.open(QIODevice::ReadOnly)); const auto before = file.readAll(); file.close();
+      settings.setValue("vaultRegistry/data", opaque); settings.sync(); }
     newLockedWindow(); QApplication::processEvents();
     EXPECT_EQ(inactivityTimer()->interval(), 60'000);
     ASSERT_NE(migrationNotice(), nullptr);
-    EXPECT_TRUE(migrationNotice()->text().contains("Enregistrement impossible"));
-    ASSERT_TRUE(file.open(QIODevice::ReadOnly)); EXPECT_EQ(file.readAll(), before);
+    EXPECT_FALSE(migrationNotice()->text().contains("Enregistrement impossible"));
+    QSettings settings("PassWall", "PassWall"); settings.sync();
+    EXPECT_EQ(settings.value("vaultRegistry/data").toByteArray(), opaque);
+    EXPECT_EQ(settings.value("security/autoLockMinutes").toInt(), 1);
     EXPECT_FALSE(window->acquireLease().unlocked);
 }
 
 TEST_F(MainWindowEditorLockTest, InactivityFailedGuiPreferenceSaveFallsBackToOneMinuteInMemory)
 {
-    QLockFile writer(QSettings("PassWall", "PassWall").fileName() + ".registry-lock");
-    ASSERT_TRUE(writer.tryLock(0)); chooseInactivityDuration(60);
+    const auto path = QSettings("PassWall", "PassWall").fileName();
+    const auto target = path + ".fixture-original";
+    ASSERT_TRUE(QFile::rename(path, target));
+    const auto before = encryptedBytes(target);
+    ASSERT_TRUE(QFile::link(target, path));
+    chooseInactivityDuration(60);
     EXPECT_TRUE(inactivityTimer()->isActive()); EXPECT_EQ(inactivityTimer()->interval(), 60'000);
     EXPECT_TRUE(window->statusBar()->currentMessage().contains("non enregistrées"));
-    writer.unlock(); EXPECT_TRUE(window->acquireLease().unlocked);
+    EXPECT_TRUE(window->acquireLease().unlocked);
+    EXPECT_TRUE(QFileInfo(path).isSymLink()); EXPECT_EQ(encryptedBytes(target), before);
+    ASSERT_TRUE(QFile::remove(path)); ASSERT_TRUE(QFile::rename(target, path));
     EXPECT_EQ(QSettings("PassWall", "PassWall").value("security/autoLockMinutes").toInt(), 1);
 }
 
@@ -5713,6 +6850,107 @@ TEST_F(MainWindowEditorLockTest, InactivityExpirationRejectsSettingDialogAndCann
     runBounded([&] { unlock(); });
     EXPECT_TRUE(inactivityTimer()->isActive()); EXPECT_EQ(inactivityTimer()->interval(), 60'000);
 }
+
+TEST_F(MainWindowEditorLockTest, PagedSearchHistoryIsClearedOnLockEvenWhenAlreadyEmpty)
+{
+    auto* search = window->findChild<QLineEdit*>(QStringLiteral("credentialSearchEdit"));
+    ASSERT_NE(search, nullptr);
+    for (bool emptyBeforeLock : {false, true}) {
+        SCOPED_TRACE(emptyBeforeLock);
+        search->insert(QStringLiteral("fictif"));
+        ASSERT_TRUE(search->isUndoAvailable());
+        if (emptyBeforeLock) {
+            search->undo();
+            ASSERT_TRUE(search->text().isEmpty());
+            ASSERT_TRUE(search->isRedoAvailable());
+        }
+        lock();
+        EXPECT_TRUE(search->text().isEmpty());
+        EXPECT_FALSE(search->isUndoAvailable());
+        EXPECT_FALSE(search->isRedoAvailable());
+        runBounded([&] { unlock(); });
+        ASSERT_TRUE(window->acquireLease().unlocked);
+        search->undo();
+        search->redo();
+        EXPECT_TRUE(search->text().isEmpty());
+        EXPECT_FALSE(search->isUndoAvailable());
+        EXPECT_FALSE(search->isRedoAvailable());
+    }
+}
+
+TEST_F(MainWindowEditorLockTest, PagedSearchPreservesUnicodeAndFieldBoundaries)
+{
+    Credential second;
+    second.assignFields({"École Ω", "", "ÜSER", "not-a-search-field", "fictitious-note"});
+    std::string error;
+    ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
+        second, error, passwall::services::BackupTriggerMode::Generational, &fixtureIdentity)) << error;
+    wipeCredential(second);
+    auto* search = window->findChild<QLineEdit*>(QStringLiteral("credentialSearchEdit"));
+    auto* list = window->findChild<QListWidget*>(QStringLiteral("credentialsList"));
+    ASSERT_NE(search, nullptr); ASSERT_NE(list, nullptr);
+    search->setText(QStringLiteral("FICTIF HTTPS://EXAMPLE.TEST"));
+    ASSERT_EQ(list->count(), 1);
+    EXPECT_EQ(list->item(0)->text(), QStringLiteral("Compte fictif\nhttps://example.test\nUtilisateur : utilisateur-fictif"));
+    search->setText(QStringLiteral("EXAMPLE.TEST UTILISATEUR"));
+    ASSERT_EQ(list->count(), 1);
+    search->setText(QStringLiteral("éCOLE ω  üser"));
+    ASSERT_EQ(list->count(), 1);
+    EXPECT_EQ(list->item(0)->text(), QStringLiteral("École Ω\nUtilisateur : ÜSER"));
+    EXPECT_EQ(list->item(0)->data(Qt::UserRole + 1).toLongLong(), QStringLiteral("École Ω").size());
+    search->setText(QStringLiteral("not-a-search-field"));
+    EXPECT_EQ(list->count(), 0);
+    search->setText(QStringLiteral("fictitious-note"));
+    EXPECT_EQ(list->count(), 0);
+    search->setText(QString{});
+    EXPECT_EQ(list->count(), 2);
+}
+
+#ifdef PASSWALL_GUI_TESTING
+TEST_F(MainWindowEditorLockTest, PagedSummaryItemFailureDiscardsPartialPageBeforeDiagnosticAndAllowsRetry)
+{
+    Credential second = makeCredential();
+    second.title = "Seconde entree fictive";
+    std::string error;
+    ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
+        second, error, passwall::services::BackupTriggerMode::Generational, &fixtureIdentity)) << error;
+    wipeCredential(second);
+    auto* search = window->findChild<QLineEdit*>(QStringLiteral("credentialSearchEdit"));
+    auto* list = window->findChild<QListWidget*>(QStringLiteral("credentialsList"));
+    auto* label = window->findChild<QLabel*>(QStringLiteral("credentialPageLabel"));
+    auto* previous = window->findChild<QPushButton*>(QStringLiteral("previousCredentialPage"));
+    auto* next = window->findChild<QPushButton*>(QStringLiteral("nextCredentialPage"));
+    ASSERT_NE(search, nullptr); ASSERT_NE(list, nullptr); ASSERT_NE(label, nullptr);
+    ASSERT_NE(previous, nullptr); ASSERT_NE(next, nullptr);
+    const auto lease = window->acquireLease();
+    int inserted = 0;
+    bool diagnosed = false;
+    QObject observer;
+    QObject::connect(list->model(), &QAbstractItemModel::rowsInserted, &observer,
+        [&] { ++inserted; });
+    passwall::tests::failSummaryItemCountdown = 2;
+    const auto reset = qScopeGuard([] { passwall::tests::failSummaryItemCountdown = 0; });
+    duringRefreshError(observer, [&](QMessageBox& warning) {
+        diagnosed = true;
+        EXPECT_EQ(passwall::tests::failSummaryItemCountdown, 0);
+        EXPECT_EQ(inserted, 1);
+        EXPECT_EQ(list->count(), 0);
+        EXPECT_TRUE(label->text().isEmpty());
+        EXPECT_FALSE(previous->isEnabled()); EXPECT_FALSE(next->isEnabled());
+        EXPECT_TRUE(window->isLeaseCurrent(lease));
+        EXPECT_TRUE(inactivityTimer()->isActive());
+        warning.accept();
+    });
+    runBounded([&] { search->setText(QStringLiteral("fictif")); });
+    ASSERT_TRUE(diagnosed);
+    EXPECT_EQ(list->count(), 0);
+    search->setText(QString{});
+    EXPECT_EQ(list->count(), 2);
+    EXPECT_TRUE(window->isLeaseCurrent(lease));
+    EXPECT_FALSE(label->text().isEmpty());
+    EXPECT_FALSE(previous->isEnabled()); EXPECT_FALSE(next->isEnabled());
+}
+#endif
 
 TEST_F(MainWindowEditorLockTest, InactivityUserInputRestartsOnlyAnActiveTimer)
 {
@@ -5741,7 +6979,9 @@ TEST_F(MainWindowEditorLockTest, InactivityOneRealMinuteExpiresWithoutSyntheticT
     EXPECT_GE(elapsed.elapsed(), 59'000); // No accelerated clock or direct timeout signal in this case.
     EXPECT_FALSE(window->isLeaseCurrent(lease)); expectLockedAfterRefresh();
     std::vector<passwall::models::CredentialSummary> output;
-    EXPECT_NE(window->copySummaries(lease, output), passwall::native::VaultAccessResult::Success);
+    EXPECT_NE(window->visitSummaries(lease, [&](const passwall::models::CredentialSummaryView&) {
+        ADD_FAILURE() << "Locked session must not visit summaries"; return false;
+    }), passwall::native::VaultAccessResult::Success);
     EXPECT_TRUE(output.empty());
 }
 
@@ -5773,9 +7013,10 @@ TEST_F(MainWindowEditorLockTest, InactivityMigratedPreferenceStillExpiresInsideR
     restartLockedWindow(0);
     QApplication::processEvents();
     ASSERT_NE(migrationNotice(), nullptr); migrationNotice()->accept();
-    corruptEntryCiphertext();
     bool checked = false;
     QObject observer;
+    passwall::storage::VaultOperationGuard reservation;
+    blockRefreshAfterAdmission(observer, reservation);
     duringRefreshError(observer, [&](QMessageBox& warning) {
         checked = true;
         EXPECT_TRUE(window->acquireLease().unlocked);
@@ -5824,3 +7065,396 @@ int main(int argc, char** argv)
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }
+
+#ifdef Q_OS_LINUX
+TEST_F(MainWindowEditorLockTest, PagedSummariesBenchmarkOneThousandEntries)
+{
+    restartLockedWindow(5);
+    std::string error;
+    QElapsedTimer timer;
+    timer.start();
+    for (int i = 1; i < 1000; ++i) {
+        Credential entry;
+        const auto title = QStringLiteral("Fictitious-page-entry-%1").arg(i, 4, 10, QLatin1Char('0')).toStdString();
+        entry.assignFields({title, "https://page.example.test", "fictitious-user", "fictitious-password", "fictitious-note"});
+        ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
+            entry, error, passwall::services::BackupTriggerMode::Generational, &fixtureIdentity)) << error;
+    }
+    const auto setupMs = timer.elapsed();
+    const auto lockedKiB = []() -> qint64 {
+        // procfs reports a zero file size despite providing readable contents.
+        // Read to actual EOF, as in the other Linux memory-locking tests.
+        std::ifstream status("/proc/self/status");
+        std::string label;
+        while (status >> label) {
+            if (label == "VmLck:") {
+                qint64 value = -1;
+                return status >> value ? value : -1;
+            }
+            std::string line;
+            std::getline(status, line);
+        }
+        return -1;
+    };
+    const auto before = lockedKiB();
+    ASSERT_GE(before, 0);
+    auto* list = window->findChild<QListWidget*>(QStringLiteral("credentialsList"));
+    auto* previous = window->findChild<QPushButton*>(QStringLiteral("previousCredentialPage"));
+    auto* next = window->findChild<QPushButton*>(QStringLiteral("nextCredentialPage"));
+    auto* search = window->findChild<QLineEdit*>(QStringLiteral("credentialSearchEdit"));
+    ASSERT_NE(list, nullptr); ASSERT_NE(previous, nullptr); ASSERT_NE(next, nullptr); ASSERT_NE(search, nullptr);
+    qint64 peakObserved = before;
+    const auto sampleLockedKiB = [&] {
+        const auto value = lockedKiB();
+        EXPECT_GE(value, 0) << "Cannot read VmLck from /proc/self/status";
+        if (value >= 0) peakObserved = std::max(peakObserved, value);
+    };
+    QObject observer;
+    QObject::connect(list->model(), &QAbstractItemModel::rowsInserted, &observer,
+        sampleLockedKiB);
+    timer.restart();
+    runBounded([&] { unlock(); });
+    const auto unlockMs = timer.elapsed();
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    ASSERT_EQ(list->count(), 32);
+    EXPECT_FALSE(previous->isEnabled()); EXPECT_TRUE(next->isEnabled());
+    const auto firstId = list->item(0)->data(Qt::UserRole).toByteArray();
+    timer.restart();
+    next->click();
+    const auto nextMs = timer.elapsed();
+    ASSERT_EQ(list->count(), 32);
+    EXPECT_NE(firstId, list->item(0)->data(Qt::UserRole).toByteArray());
+    EXPECT_TRUE(previous->isEnabled());
+    previous->click();
+    ASSERT_EQ(list->count(), 32);
+    EXPECT_EQ(firstId, list->item(0)->data(Qt::UserRole).toByteArray());
+    std::size_t visited = 0;
+    QString target;
+    ASSERT_TRUE(CredentialService::visitSummaries(vaultPath.toStdString(), verificationKey,
+        [&](const passwall::models::CredentialSummaryView& summary) {
+            ++visited;
+            sampleLockedKiB();
+            if (visited > 32 && summary.title.starts_with("Fictitious-page-entry-"))
+                target = QString::fromUtf8(summary.title.data(), qsizetype(summary.title.size()));
+            return true;
+        }, error)) << error;
+    EXPECT_EQ(visited, 1000u);
+    ASSERT_FALSE(target.isEmpty());
+    timer.restart();
+    search->setText(target);
+    const auto searchMs = timer.elapsed();
+    ASSERT_EQ(list->count(), 1);
+    EXPECT_TRUE(list->item(0)->text().startsWith(target));
+    EXPECT_FALSE(previous->isEnabled()); EXPECT_FALSE(next->isEnabled());
+    const auto after = lockedKiB();
+    EXPECT_GE(after, before);
+    peakObserved = std::max(peakObserved, after);
+    EXPECT_LT(peakObserved-before, 2048); // bounded page, not 1000 locked records
+    lock();
+    EXPECT_EQ(list->count(), 0);
+    EXPECT_EQ(lockedKiB(), before);
+    std::printf("R04-2 1000 entries: fixture=%lld ms unlock=%lld ms next=%lld ms search=%lld ms VmLck baseline=%lld KiB sampled_peak=%lld KiB unlocked=%lld KiB\n",
+        static_cast<long long>(setupMs), static_cast<long long>(unlockMs), static_cast<long long>(nextMs),
+        static_cast<long long>(searchMs), static_cast<long long>(before), static_cast<long long>(peakObserved), static_cast<long long>(after));
+}
+#endif
+
+#if defined(Q_OS_LINUX) && defined(PASSWALL_GUI_TESTING)
+namespace {
+// Run the actual production Host, but never let a failed socket connection
+// launch the real application. A private copy has no sibling passwall_app,
+// and its runtime/configuration directories are private to this test.
+class NativeGuiExchange final {
+private:
+    MainWindow& window_;
+    VaultLease lease_;
+    QTemporaryDir runtime_{QStringLiteral("/tmp/pw-native-gui-XXXXXX")};
+    QString executable_;
+public:
+    explicit NativeGuiExchange(MainWindow& window)
+        : window_(window), lease_(window.acquireLease()) {}
+    ~NativeGuiExchange()
+    {
+        // Clear callbacks before destroying their test state, including on an
+        // assertion failure. The runtime directory outlives both endpoints.
+        bridge.setPayloadSegmentAcceptedHandlerForTesting({});
+        bridge.stop();
+    }
+
+    void initialize()
+    {
+        ASSERT_TRUE(lease_.unlocked);
+        ASSERT_TRUE(runtime_.isValid());
+        const auto executable = runtime_.filePath("passwall_native_host");
+        ASSERT_TRUE(QFile::copy(QCoreApplication::applicationDirPath()
+            + QStringLiteral("/passwall_native_host"), executable));
+        ASSERT_TRUE(QFile::setPermissions(executable, QFileDevice::ReadOwner
+            | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+        QString error;
+        ASSERT_TRUE(bridge.startAtPath(runtime_.filePath("passwall-native-bridge.sock"), error))
+            << error.toStdString();
+        bridge.invalidateSession(lease_.generation);
+        bridge.setRequestHandler([this](const passwall::native::NativeRequest& request) {
+            return window_.handleNativeRequest(request);
+        });
+        executable_ = executable;
+    }
+
+    void start(const QJsonObject& request)
+    {
+        ASSERT_FALSE(executable_.isEmpty());
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("XDG_RUNTIME_DIR", runtime_.path());
+        environment.insert("XDG_CONFIG_HOME", runtime_.path());
+        environment.insert("HOME", runtime_.path());
+        host.setProcessEnvironment(environment);
+        host.setProgram(executable_);
+        host.start();
+        ASSERT_TRUE(host.waitForStarted(2000));
+        const auto payload = QJsonDocument(request).toJson(QJsonDocument::Compact);
+        unsigned char header[passwall::native::NativeMessageFrameHeaderBytes];
+        passwall::native::encodeLe(header, payload.size(), sizeof(header));
+        const QByteArray frame = QByteArray(reinterpret_cast<const char*>(header), sizeof(header)) + payload;
+        ASSERT_EQ(host.write(frame), frame.size());
+        host.closeWriteChannel();
+    }
+
+    void finish(QJsonObject& result)
+    {
+        ASSERT_TRUE(passwall::tests::waitFor([this] { return host.state() == QProcess::NotRunning; }, 65000));
+        ASSERT_EQ(host.exitStatus(), QProcess::NormalExit);
+        ASSERT_EQ(host.exitCode(), 0);
+        const auto frame = host.readAllStandardOutput();
+        ASSERT_GE(frame.size(), 4);
+        const auto length = passwall::native::decodeLe(
+            reinterpret_cast<const unsigned char*>(frame.constData()), 4);
+        ASSERT_GT(length, 0u);
+        ASSERT_LE(length, passwall::native::NativeMessageMaxPayloadBytes);
+        // Exactly one Firefox frame. No private deadline/confirmation bytes
+        // and no second error frame appended to a partially published reply.
+        ASSERT_EQ(static_cast<std::uint64_t>(frame.size()), length + 4);
+        QJsonParseError error;
+        const auto document = QJsonDocument::fromJson(frame.mid(4), &error);
+        ASSERT_EQ(error.error, QJsonParseError::NoError);
+        ASSERT_TRUE(document.isObject());
+        result = document.object();
+    }
+
+    VaultLease lease() const noexcept { return lease_; }
+    passwall::native::NativeBridgeServer bridge;
+    QProcess host;
+};
+
+long hostLockedKiB(qint64 pid)
+{
+    if (pid <= 0) return -1;
+    std::ifstream status("/proc/" + std::to_string(pid) + "/status");
+    std::string label, line;
+    while (status >> label) {
+        if (label == "VmLck:") {
+            long kib = -1;
+            return status >> kib ? kib : -1;
+        }
+        std::getline(status, line);
+    }
+    return -1;
+}
+
+QJsonObject nativeSearch()
+{
+    return {{"type", "search_credentials"}, {"url", "https://example.test"}};
+}
+
+// A real protected search response is pending at the segment observer. The
+// first controller signal must see that response already revoked, not just
+// a lease denied by the UI. Reenter Qt at precisely that earlier boundary.
+void expectNativeRevokedBeforeTransition(MainWindow& window, bool close, bool external)
+{
+    NativeGuiExchange exchange(window);
+    ASSERT_NO_FATAL_FAILURE(exchange.initialize());
+    const long baseline = clipboardLockedKiB();
+    ASSERT_GE(baseline, 0);
+    auto* status = window.findChild<passwall::gui::GenerationalBackupStatusController*>();
+    auto* rotation = window.findChild<passwall::services::GenerationalBackupRotationController*>();
+    ASSERT_NE(status, nullptr);
+    ASSERT_NE(rotation, nullptr);
+    QObject observer;
+    bool triggered = false, firstControllerSeen = false;
+    const auto acknowledged = std::make_shared<bool>(false);
+    long pendingKiB = -1;
+    const auto atController = [&] {
+        if (!triggered || firstControllerSeen) return;
+        firstControllerSeen = true;
+        EXPECT_FALSE(window.isLeaseCurrent(exchange.lease()));
+        EXPECT_FALSE(window.acquireLease().unlocked);
+        const long afterRevoke = clipboardLockedKiB();
+        EXPECT_GE(afterRevoke, 0);
+        EXPECT_GE(pendingKiB - afterRevoke, 1024); // actual 1 MiB search allocation released
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        EXPECT_FALSE(*acknowledged); // no successful external-lock ack during cleanup
+    };
+    if (close) {
+        QObject::connect(rotation, &passwall::services::GenerationalBackupRotationController::shutdownDrainCompleted,
+            &observer, atController, Qt::DirectConnection);
+    } else {
+        QObject::connect(status, &passwall::gui::GenerationalBackupStatusController::presentationChanged,
+            &observer, atController, Qt::DirectConnection);
+    }
+    exchange.bridge.setPayloadSegmentAcceptedHandlerForTesting([&](std::uint64_t generation, std::size_t count) {
+        if (triggered) return;
+        EXPECT_EQ(generation, exchange.lease().generation);
+        EXPECT_GT(count, 0u);
+        pendingKiB = clipboardLockedKiB();
+        EXPECT_GE(pendingKiB - baseline, 1024);
+        triggered = true;
+        if (close) {
+            window.close();
+        } else if (external) {
+            window.requestExternalLock([acknowledged](bool cleaned) { EXPECT_TRUE(cleaned); *acknowledged = cleaned; });
+        } else {
+            auto* button = window.findChild<QPushButton*>("lockVaultButton");
+            ASSERT_NE(button, nullptr);
+            button->click();
+        }
+    });
+    ASSERT_NO_FATAL_FAILURE(exchange.start(nativeSearch()));
+    QJsonObject result;
+    ASSERT_NO_FATAL_FAILURE(exchange.finish(result));
+    EXPECT_TRUE(triggered);
+    EXPECT_TRUE(firstControllerSeen);
+    EXPECT_FALSE(window.acquireLease().unlocked);
+    // The Host may send a public diagnostic, but never the unconfirmed search.
+    EXPECT_FALSE(result.value("ok").toBool());
+    EXPECT_TRUE(result.value("error").isString());
+    EXPECT_FALSE(result.contains("credentials"));
+    EXPECT_FALSE(result.contains("password"));
+    if (external)
+        EXPECT_TRUE(passwall::tests::waitFor([&] { return *acknowledged; }));
+    if (close)
+        EXPECT_TRUE(passwall::tests::waitFor([&] { return !window.isVisible(); }));
+    const auto afterCleanup = clipboardLockedKiB();
+    EXPECT_GE(afterCleanup, 0);
+    EXPECT_LE(afterCleanup, baseline);
+}
+} // namespace
+
+TEST_F(MainWindowEditorLockTest, R045NativeManualLockRevokesBeforeControllerReentry)
+{
+    expectNativeRevokedBeforeTransition(*window, false, false);
+}
+
+TEST_F(MainWindowEditorLockTest, R045NativeExternalLockRevokesBeforeControllerReentry)
+{
+    expectNativeRevokedBeforeTransition(*window, false, true);
+}
+
+TEST_F(MainWindowEditorLockTest, R045NativeCloseRevokesBeforeDrainSignal)
+{
+    expectNativeRevokedBeforeTransition(*window, true, false);
+}
+
+TEST_F(MainWindowEditorLockTest, R045NativeRealHostSearchAndSelectedCredentialMeasureLockedMemory)
+{
+    restartLockedWindow(5);
+    std::string error;
+    for (int i = 1; i < 1000; ++i) {
+        Credential entry;
+        const auto title = QStringLiteral("Fictitious-native-%1").arg(i, 4, 10, QLatin1Char('0')).toStdString();
+        const std::string username(200, 'u');
+        entry.assignFields({title, "https://example.test", username, "fictitious-password", "fictitious-note"});
+        ASSERT_TRUE(CredentialService::add(vaultPath.toStdString(), verificationKey,
+            entry, error, passwall::services::BackupTriggerMode::Generational, &fixtureIdentity)) << error;
+    }
+    const auto lockedBaseline = clipboardLockedKiB();
+    ASSERT_GE(lockedBaseline, 0);
+    runBounded([&] { unlock(); });
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    const auto unlockedBaseline = clipboardLockedKiB();
+    ASSERT_GE(unlockedBaseline, lockedBaseline);
+    long sampledAppPeak = unlockedBaseline, observedEmission = -1, observedHostPeak = -1;
+    std::size_t segments = 0;
+    QElapsedTimer elapsed;
+    qint64 searchMs = -1;
+    {
+        NativeGuiExchange exchange(*window);
+        ASSERT_NO_FATAL_FAILURE(exchange.initialize());
+        exchange.bridge.setPayloadSegmentAcceptedHandlerForTesting([&](std::uint64_t generation, std::size_t count) {
+            EXPECT_EQ(generation, exchange.lease().generation);
+            EXPECT_GT(count, 0u);
+            ++segments;
+            observedEmission = std::max(observedEmission, clipboardLockedKiB());
+            // Keep the final private confirmation withheld while the actual
+            // Host receives the protected frame. No artificial slow I/O.
+            if (segments == 1) {
+                const auto pid = exchange.host.processId();
+                EXPECT_TRUE(passwall::tests::waitFor([&] {
+                    observedHostPeak = std::max(observedHostPeak, hostLockedKiB(pid));
+                    return observedHostPeak >= 64;
+                }, 1000));
+            } else {
+                observedHostPeak = std::max(observedHostPeak, hostLockedKiB(exchange.host.processId()));
+            }
+        });
+        // Procfs sampling from another thread also observes allocations while
+        // the GUI thread is synchronously traversing the actual SQLite vault.
+        // The value is only read by this thread until after join().
+        std::jthread sampler([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                sampledAppPeak = std::max(sampledAppPeak, clipboardLockedKiB());
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        });
+        elapsed.start();
+        ASSERT_NO_FATAL_FAILURE(exchange.start(nativeSearch()));
+        QJsonObject result;
+        ASSERT_NO_FATAL_FAILURE(exchange.finish(result));
+        searchMs = elapsed.elapsed();
+        sampler.request_stop();
+        sampler.join();
+        ASSERT_TRUE(result.value("ok").toBool());
+        EXPECT_EQ(result.value("type").toString(), QStringLiteral("credential_matches"));
+        const auto matches = result.value("credentials").toArray();
+        ASSERT_EQ(matches.size(), 1000);
+        for (const auto& match : matches) {
+            const auto object = match.toObject();
+            EXPECT_TRUE(object.value("id").isString());
+            EXPECT_TRUE(object.value("title").isString());
+            EXPECT_TRUE(object.value("username").isString());
+            EXPECT_FALSE(object.contains("password"));
+            EXPECT_FALSE(object.contains("notes"));
+        }
+        EXPECT_GT(segments, 1u);
+        EXPECT_GE(observedEmission - unlockedBaseline, 1024);
+        EXPECT_GE(observedHostPeak, 64);
+        EXPECT_LE(observedHostPeak, 8192);
+        sampledAppPeak = std::max(sampledAppPeak, observedEmission);
+        EXPECT_LT(sampledAppPeak - unlockedBaseline, 2048); // this fixture, not a vault size limit
+        EXPECT_LE(sampledAppPeak, 8192);
+        EXPECT_EQ(clipboardLockedKiB(), unlockedBaseline);
+    }
+    // A second independent exchange uses the original ID and exact origin,
+    // exercises the real targeted credential path, and must preserve the fields
+    // exactly (only fictitious test data are ever transported here).
+    {
+        NativeGuiExchange exchange(*window);
+        ASSERT_NO_FATAL_FAILURE(exchange.initialize());
+        const auto id = QString::fromLatin1(QByteArray(
+            reinterpret_cast<const char*>(entryId.data()), entryId.size()).toHex());
+        ASSERT_NO_FATAL_FAILURE(exchange.start({{"type", "get_credential"},
+            {"url", "https://example.test"}, {"id", id}}));
+        QJsonObject result;
+        ASSERT_NO_FATAL_FAILURE(exchange.finish(result));
+        ASSERT_TRUE(result.value("ok").toBool());
+        EXPECT_EQ(result.value("type").toString(), QStringLiteral("credential_selected"));
+        EXPECT_TRUE(result.value("username").toString() == QStringLiteral("utilisateur-fictif"));
+        EXPECT_TRUE(result.value("password").toString() == QStringLiteral("fictitious-password-initial"));
+        EXPECT_FALSE(result.contains("notes"));
+        EXPECT_EQ(clipboardLockedKiB(), unlockedBaseline);
+    }
+    lock();
+    EXPECT_EQ(clipboardLockedKiB(), lockedBaseline);
+    std::printf("R04-5 1000 native matches: search=%lld ms app_locked=%ld KiB app_unlocked=%ld KiB app_sampled_peak=%ld KiB host_observed_peak=%ld KiB segments=%zu\n",
+        static_cast<long long>(searchMs), lockedBaseline, unlockedBaseline,
+        sampledAppPeak, observedHostPeak, segments);
+}
+#endif

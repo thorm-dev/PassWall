@@ -28,7 +28,15 @@ Failure executable(const QString& path) noexcept
     return inspect(path, metadata);
 }
 
-Failure processExecutable(pid_t process, const QString& expected) noexcept
+Failure executableMatches(const QString& path, const ExecutableIdentity& identity) noexcept
+{
+    struct stat metadata {};
+    if (const auto failure = inspect(path, metadata); failure != Failure::None) return failure;
+    return metadata.st_dev == identity.device && metadata.st_ino == identity.inode
+        ? Failure::None : Failure::IdentityMismatch;
+}
+
+Failure processExecutable(pid_t process, const QString& expected, ExecutableIdentity* verified) noexcept
 {
     struct stat trusted {}, actual {};
     if (const auto failure = inspect(expected, trusted); failure != Failure::None) return failure;
@@ -40,6 +48,7 @@ Failure processExecutable(pid_t process, const QString& expected) noexcept
     }
     if (actual.st_dev != trusted.st_dev || actual.st_ino != trusted.st_ino)
         return Failure::IdentityMismatch;
+    if (verified) *verified = {actual.st_dev, actual.st_ino};
     return Failure::None;
 }
 

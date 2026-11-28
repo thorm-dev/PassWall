@@ -33,7 +33,6 @@ if(NOT TARGET SQLite3::SQLite3)
     add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
 endif()
 find_package(GTest REQUIRED)
-find_package(nlohmann_json REQUIRED)
 find_package(PkgConfig REQUIRED)
 
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
@@ -95,10 +94,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(passwall_tests PRIVATE
         -Wl,--wrap=_Znwm
         -Wl,--wrap=sodium_malloc
+        -Wl,--wrap=sodium_mlock
+        -Wl,--wrap=sodium_mprotect_noaccess
         -Wl,--wrap=sodium_memzero
         -Wl,--wrap=sqlite3_exec
         -Wl,--wrap=sqlite3_extended_errcode
         -Wl,--wrap=sqlite3_txn_state
+        -Wl,--wrap=sqlite3_set_authorizer
         -Wl,--wrap=sqlite3_step
         -Wl,--wrap=sqlite3_close_v2)
 endif()
@@ -106,11 +108,37 @@ endif()
 include(GoogleTest)
 gtest_discover_tests(passwall_tests)
 
+# R5b: V2 cryptographic component.
+add_library(passwall_v2_core STATIC EXCLUDE_FROM_ALL src/core/vault_v2.cpp)
+target_include_directories(passwall_v2_core PUBLIC src)
+target_link_libraries(passwall_v2_core PUBLIC PkgConfig::SODIUM)
+add_executable(passwall_v2_tests tests/test_vault_v2.cpp src/core/crypto_engine.cpp
+    src/storage/sqlite_connection_config.cpp src/storage/vault_v2_content.cpp
+    src/services/vault_v2_session.cpp tests/test_vault_v2_session.cpp
+    src/services/v2_backup_authority.cpp tests/test_v2_backup_authority.cpp)
+target_link_libraries(passwall_v2_tests PRIVATE passwall_v2_core Qt6::Core GTest::gtest_main SQLite3::SQLite3 passwall_vault_operations)
+target_compile_definitions(passwall_v2_tests PRIVATE
+    PASSWALL_V2_VECTORS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/reference_vectors/passwall_R5a_reference_vectors.json")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(passwall_v2_tests PRIVATE PASSWALL_V2_FAULT_INJECTION)
+    target_link_options(passwall_v2_tests PRIVATE
+        -Wl,--wrap=sodium_malloc -Wl,--wrap=sodium_free
+        -Wl,--wrap=sodium_mlock -Wl,--wrap=sodium_mprotect_noaccess
+        -Wl,--wrap=sqlite3_exec -Wl,--wrap=fsync)
+endif()
+gtest_discover_tests(passwall_v2_tests)
+
 # Local metadata/preferences only: no keys or credentials in QSettings.
 add_library(passwall_vault_preferences STATIC src/services/vault_preferences_store.cpp
-    src/services/vault_replacement_authorization.cpp)
+    src/services/vault_file_identity.cpp
+    src/services/ui_preferences_store.cpp)
 target_include_directories(passwall_vault_preferences PUBLIC src)
 target_link_libraries(passwall_vault_preferences PUBLIC Qt6::Core SQLite3::SQLite3 passwall_vault_operations)
+# One restoration authorization implementation; only the direct test binary
+# compiles it separately to expose its private issuer to the test fixture.
+add_library(passwall_restore_authorization OBJECT src/services/vault_replacement_authorization.cpp)
+target_include_directories(passwall_restore_authorization PRIVATE src)
+target_link_libraries(passwall_restore_authorization PRIVATE Qt6::Core SQLite3::SQLite3)
 target_link_libraries(passwall_tests PRIVATE passwall_vault_preferences)
 add_executable(passwall_preferences_tests
     tests/isolated_vault_settings.cpp
@@ -121,7 +149,7 @@ target_link_libraries(passwall_preferences_tests PRIVATE
     passwall_vault_preferences GTest::gtest_main)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(passwall_preferences_tests PRIVATE
-        -Wl,--wrap=_ZNK9QSettings6statusEv -Wl,--wrap=fsync)
+        -Wl,--wrap=_ZNK9QSettings6statusEv)
 endif()
 gtest_discover_tests(passwall_preferences_tests)
 
@@ -174,6 +202,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         -Wl,--wrap=_Znwm
         -Wl,--wrap=sqlite3_open_v2
         -Wl,--wrap=sqlite3_db_config
+        -Wl,--wrap=sqlite3_enable_load_extension
+        -Wl,--wrap=sqlite3_limit
+        -Wl,--wrap=sqlite3_set_authorizer
         -Wl,--wrap=sqlite3_busy_timeout
         -Wl,--wrap=sqlite3_close_v2
         -Wl,--wrap=sqlite3_prepare_v2
@@ -189,14 +220,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Keyless snapshot engine: no Widgets, vault keys or application integration.
     add_library(passwall_vault_snapshot STATIC
         src/services/vault_snapshot_service.cpp
+        src/services/backup_filesystem_policy.hpp
         src/storage/sqlite_connection_config.cpp
         src/storage/vault_storage.cpp)
     target_include_directories(passwall_vault_snapshot PUBLIC src)
     target_link_libraries(passwall_vault_snapshot PUBLIC SQLite3::SQLite3 passwall_vault_operations)
     target_link_libraries(passwall_vault_preferences PUBLIC passwall_vault_snapshot)
-    # Recovery gate before every storage/snapshot SQL open. Static libraries
-    # form a small strongly-connected component; CMake repeats it for linking.
-    target_link_libraries(passwall_vault_snapshot PUBLIC passwall_vault_preferences)
+    # Physical identity inspection uses the shared SQLite policy. The
+    # keyless snapshot engine no longer depends on the preferences store.
 
     # Binds each production generational request to its physical source,
     # family, installation series and destination, then exposes only a guarded
@@ -244,6 +275,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         -Wl,--wrap=sqlite3_prepare_v2
         -Wl,--wrap=sqlite3_finalize
         -Wl,--wrap=sqlite3_exec
+        -Wl,--wrap=sqlite3_set_authorizer
         -Wl,--wrap=sqlite3_step
         -Wl,--wrap=sqlite3_backup_init
         -Wl,--wrap=sqlite3_backup_step
@@ -251,19 +283,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         -Wl,--wrap=fstatfs
         -Wl,--wrap=fsync
         -Wl,--wrap=linkat
+        -Wl,--wrap=renameat2
         -Wl,--wrap=unlinkat)
     gtest_discover_tests(passwall_snapshot_tests)
 
     # Single capability-scoped engine shared by direct and delegated execution.
     # Deliberately separate from the keyless snapshot/backup binaries.
     add_library(passwall_vault_replacement STATIC
+        src/storage/vault_v2_content.cpp
         src/services/vault_replacement_service.cpp
         src/services/credential_service.cpp
         src/services/vault_key_service.cpp
         src/core/crypto_engine.cpp)
     target_include_directories(passwall_vault_replacement PUBLIC src)
     target_link_libraries(passwall_vault_replacement PUBLIC passwall_vault_snapshot
-        passwall_vault_preferences PkgConfig::SODIUM)
+        passwall_vault_preferences passwall_v2_core PkgConfig::SODIUM)
 
     # Restore-only secret transport and supervisor; keyless backup stays separate.
     add_library(passwall_restore_driver STATIC
@@ -272,21 +306,28 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(passwall_restore_driver PUBLIC src)
     target_link_libraries(passwall_restore_driver PUBLIC passwall_vault_replacement Qt6::Core)
     add_executable(passwall_restore_worker src/services/restore_worker_main.cpp)
+    target_sources(passwall_restore_worker PRIVATE $<TARGET_OBJECTS:passwall_restore_authorization>)
     target_link_libraries(passwall_restore_worker PRIVATE passwall_restore_driver)
 
-    # Separate worker for isolated test parents; NEVER linked into production.
-    add_executable(passwall_restore_worker_test src/services/restore_worker_main.cpp tests/restore_worker_memory_probe.cpp)
-    target_link_libraries(passwall_restore_worker_test PRIVATE passwall_restore_driver)
-    target_link_options(passwall_restore_worker_test PRIVATE
-        -Wl,--wrap=sodium_malloc -Wl,--wrap=sodium_free -Wl,--wrap=send)
-    target_compile_definitions(passwall_restore_worker_test PRIVATE PASSWALL_RESTORE_WORKER_TESTING
-        RESTORE_TEST_PARENT="$<TARGET_FILE:passwall_restore_job_tests>"
-        RESTORE_GUI_PARENT="$<TARGET_FILE:passwall_gui_tests>")
+    # One instrumented worker, never installed, using production authorization.
+    foreach(worker_target passwall_restore_worker_test)
+        add_executable(${worker_target} src/services/restore_worker_main.cpp tests/restore_worker_memory_probe.cpp)
+        target_link_libraries(${worker_target} PRIVATE passwall_restore_driver)
+        target_link_options(${worker_target} PRIVATE
+            -Wl,--wrap=sodium_malloc -Wl,--wrap=sodium_free -Wl,--wrap=send)
+        target_compile_definitions(${worker_target} PRIVATE PASSWALL_RESTORE_WORKER_TESTING
+            RESTORE_TEST_PARENT="$<TARGET_FILE:passwall_restore_job_tests>"
+            RESTORE_GUI_PARENT="$<TARGET_FILE:passwall_gui_tests>"
+            RESTORE_V2_GUI_PARENT="$<TARGET_FILE:passwall_v2_gui_tests>"
+            RESTORE_ENGINE_PARENT="$<TARGET_FILE:passwall_replacement_tests>")
+    endforeach()
+    target_sources(passwall_restore_worker_test PRIVATE $<TARGET_OBJECTS:passwall_restore_authorization>)
     add_executable(passwall_restore_job_tests tests/test_restore_job.cpp tests/isolated_vault_settings.cpp)
     # Compile-only boundary assertions, deliberately not linked (stand-in names).
     add_library(passwall_restore_issuer_probe OBJECT tests/restore_issuer_boundary_probe.cpp)
     target_include_directories(passwall_restore_issuer_probe PRIVATE src)
     target_link_libraries(passwall_restore_issuer_probe PRIVATE Qt6::Core)
+    target_sources(passwall_restore_job_tests PRIVATE $<TARGET_OBJECTS:passwall_restore_authorization>)
     target_link_libraries(passwall_restore_job_tests PRIVATE passwall_restore_driver GTest::gtest Qt6::Core)
     target_link_options(passwall_restore_job_tests PRIVATE -Wl,--wrap=sodium_malloc -Wl,--wrap=sodium_free)
     target_compile_definitions(passwall_restore_job_tests PRIVATE
@@ -300,34 +341,47 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # authorization has no public factory or boolean cleanup assertion.
     add_executable(passwall_replacement_tests tests/test_vault_replacement.cpp
         tests/test_vault_replacement_engine.cpp
+        src/storage/vault_v2_content.cpp
+        src/services/vault_v2_session.cpp
         tests/isolated_vault_settings.cpp
-        src/services/vault_preferences_store.cpp
+        src/services/vault_file_identity.cpp
         src/services/vault_replacement_authorization.cpp
         src/services/vault_replacement_service.cpp
+        src/services/restore_job.hpp src/services/restore_job.cpp
+        src/services/restore_executable_trust.hpp src/services/restore_executable_trust.cpp
         src/services/vault_lifecycle_service.cpp
         src/services/credential_service.cpp
         src/services/vault_key_service.cpp src/core/crypto_engine.cpp)
-    target_compile_definitions(passwall_replacement_tests PRIVATE PASSWALL_REPLACEMENT_TESTING)
-    target_link_libraries(passwall_replacement_tests PRIVATE passwall_vault_snapshot
-        GTest::gtest Qt6::Core PkgConfig::SODIUM)
-    target_link_options(passwall_replacement_tests PRIVATE -Wl,--wrap=fsync -Wl,--wrap=openat
-        -Wl,--wrap=_ZN9QSettings4syncEv -Wl,--wrap=renameat2
-        -Wl,--wrap=_Znwm -Wl,--wrap=sodium_malloc -Wl,--wrap=sodium_free
-        -Wl,--wrap=sodium_memzero -Wl,--wrap=sqlite3_step
+    target_compile_definitions(passwall_replacement_tests PRIVATE PASSWALL_REPLACEMENT_TESTING
+        RESTORE_ENGINE_TEST_WORKER="$<TARGET_FILE:passwall_restore_worker_test>")
+    add_dependencies(passwall_replacement_tests passwall_restore_worker_test)
+    target_link_libraries(passwall_replacement_tests PRIVATE passwall_vault_preferences
+        passwall_vault_snapshot passwall_global_backup_preferences passwall_v2_core GTest::gtest Qt6::Core PkgConfig::SODIUM)
+    target_link_options(passwall_replacement_tests PRIVATE -Wl,--wrap=fsync -Wl,--wrap=renameat2
+        -Wl,--wrap=sodium_malloc -Wl,--wrap=sodium_free
+        -Wl,--wrap=sqlite3_step
         -Wl,--wrap=crypto_aead_xchacha20poly1305_ietf_decrypt -Wl,--wrap=fstatfs
         -Wl,--wrap=sqlite3_backup_step -Wl,--wrap=linkat)
     gtest_discover_tests(passwall_replacement_tests)
 
+    # Real production store, snapshot engine, CRUD and transient authorization.
+    # The issuer friend is restricted to this separate test executable and
+    # does not enable the historical restoration or registry compositions.
+    add_executable(passwall_production_admission_tests
+        tests/test_production_admission.cpp tests/isolated_vault_settings.cpp
+        src/services/vault_lifecycle_service.cpp
+        src/services/vault_replacement_authorization.cpp)
+    target_compile_definitions(passwall_production_admission_tests PRIVATE PASSWALL_REPLACEMENT_TESTING)
+    target_link_libraries(passwall_production_admission_tests PRIVATE
+        passwall_vault_replacement GTest::gtest Qt6::Core PkgConfig::SODIUM)
+    gtest_discover_tests(passwall_production_admission_tests)
+
     # Short-lived keyless backup process and standalone asynchronous Qt driver.
-    # Two keyless modes (snapshot / optional automatic-version rotation).
+    # Two keyless copy modes (exclusive export / shared snapshot).
     add_library(passwall_backup_publication_verifier STATIC
         src/services/backup_publication_verifier.cpp)
     target_include_directories(passwall_backup_publication_verifier PUBLIC src)
     target_link_libraries(passwall_backup_publication_verifier PUBLIC Qt6::Core)
-    add_library(passwall_backup_rotation STATIC src/services/backup_rotation_service.cpp)
-    target_include_directories(passwall_backup_rotation PUBLIC src)
-    target_link_libraries(passwall_backup_rotation PUBLIC
-        passwall_vault_preferences passwall_backup_publication_verifier Qt6::Core)
     # Explicit destructive generational rotation service. It is invoked only
     # after a confirmed generational publication by its GUI controller.
     add_library(passwall_backup_series_rotation STATIC EXCLUDE_FROM_ALL
@@ -335,40 +389,47 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(passwall_backup_series_rotation PUBLIC src)
     target_link_libraries(passwall_backup_series_rotation PUBLIC
         passwall_backup_destination passwall_backup_publication_verifier Qt6::Core)
-    # CTest discovers each GTest as a separate process. Schema creation still
-    # checks the recovery registry, so every process needs its own QSettings
-    # root and .registry-lock even though its vault files are already private.
+    # CTest discovers each GTest as a separate process; keep any ordinary
+    # settings isolated from the real application.
     add_executable(passwall_backup_series_rotation_tests
         tests/test_backup_series_rotation_service.cpp
         tests/isolated_vault_settings.cpp)
     target_link_libraries(passwall_backup_series_rotation_tests PRIVATE
         passwall_backup_series_rotation GTest::gtest_main)
     target_link_options(passwall_backup_series_rotation_tests PRIVATE
-        -Wl,--wrap=unlinkat -Wl,--wrap=fsync)
+        -Wl,--wrap=unlinkat -Wl,--wrap=fsync -Wl,--wrap=fstatfs)
     gtest_discover_tests(passwall_backup_series_rotation_tests)
-    add_executable(passwall_backup_worker src/services/backup_worker_main.cpp)
-    target_link_libraries(passwall_backup_worker PRIVATE passwall_backup_rotation)
+    # V2 worker uses the public-only proof API; no key is sent to the worker.
+    set(backup_worker_v2_sources src/services/v2_backup_candidate.cpp
+        src/storage/vault_v2_content.cpp src/core/crypto_engine.cpp)
+    target_sources(passwall_backup_series_rotation PRIVATE ${backup_worker_v2_sources})
+    target_link_libraries(passwall_backup_series_rotation PUBLIC passwall_v2_core)
+    add_executable(passwall_backup_worker src/services/backup_worker_main.cpp ${backup_worker_v2_sources})
+    target_link_libraries(passwall_backup_worker PRIVATE
+        passwall_vault_snapshot passwall_backup_publication_verifier passwall_v2_core)
     add_library(passwall_backup_driver STATIC
         src/services/backup_job.hpp src/services/backup_job.cpp)
     target_include_directories(passwall_backup_driver PUBLIC src)
-    target_link_libraries(passwall_backup_driver PUBLIC Qt6::Core passwall_vault_operations)
+    target_link_libraries(passwall_backup_driver PUBLIC Qt6::Core passwall_vault_operations
+        passwall_backup_publication_verifier passwall_v2_core)
     # 2I-4B: the prepared destination owns the single snapshot capability until
     # its final owner-thread admission transfers it into BackupJob.
     target_link_libraries(passwall_backup_destination PUBLIC passwall_backup_driver)
     add_library(passwall_automatic_backup STATIC
-        src/services/automatic_backup_coordinator.hpp src/services/automatic_backup_coordinator.cpp)
+        src/services/automatic_backup_coordinator.hpp src/services/automatic_backup_coordinator.cpp
+        src/services/v2_backup_authority.cpp src/services/vault_v2_session.cpp
+        src/storage/vault_v2_content.cpp src/core/crypto_engine.cpp)
     target_include_directories(passwall_automatic_backup PUBLIC src)
     # The production coordinator owns the single immutable generational queue.
     target_link_libraries(passwall_automatic_backup PUBLIC
-        passwall_backup_destination passwall_backup_driver passwall_vault_preferences)
+        passwall_backup_destination passwall_backup_driver passwall_vault_preferences passwall_v2_core)
     add_executable(passwall_automatic_backup_tests tests/test_automatic_backup.cpp
         src/services/credential_service.cpp src/services/vault_key_service.cpp src/core/crypto_engine.cpp)
     target_link_libraries(passwall_automatic_backup_tests PRIVATE
         passwall_automatic_backup GTest::gtest PkgConfig::SODIUM)
     target_link_options(passwall_automatic_backup_tests PRIVATE
-        -Wl,--wrap=fsync -Wl,--wrap=fstatfs
-        -Wl,--wrap=_ZN8QProcess4killEv -Wl,--wrap=_ZN8QProcess9terminateEv
-        -Wl,--wrap=_ZN9QDateTime15currentDateTimeEv)
+        -Wl,--wrap=fstatfs
+        -Wl,--wrap=_ZN8QProcess4killEv -Wl,--wrap=_ZN8QProcess9terminateEv)
     target_compile_definitions(passwall_automatic_backup_tests PRIVATE
         AUTO_REAL_WORKER="$<TARGET_FILE:passwall_backup_worker>"
         AUTO_FAKE_WORKER="$<TARGET_FILE:passwall_fake_backup_worker>"
@@ -379,17 +440,39 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     add_executable(passwall_fake_backup_worker tests/fake_backup_worker.cpp)
     target_include_directories(passwall_fake_backup_worker PRIVATE src)
-    target_link_libraries(passwall_fake_backup_worker PRIVATE passwall_backup_rotation)
+    target_link_libraries(passwall_fake_backup_worker PRIVATE passwall_backup_publication_verifier)
     target_compile_definitions(passwall_backup_destination_tests PRIVATE
         INITIAL_FAKE_BACKUP_WORKER="$<TARGET_FILE:passwall_fake_backup_worker>")
     add_dependencies(passwall_backup_destination_tests passwall_fake_backup_worker)
     add_executable(passwall_backup_worker_probe
-        src/services/backup_worker_main.cpp tests/backup_worker_faults.cpp)
-    target_link_libraries(passwall_backup_worker_probe PRIVATE passwall_backup_rotation)
+        src/services/backup_worker_main.cpp tests/backup_worker_faults.cpp ${backup_worker_v2_sources})
+    target_link_libraries(passwall_backup_worker_probe PRIVATE
+        passwall_vault_snapshot passwall_backup_publication_verifier passwall_v2_core)
     target_link_options(passwall_backup_worker_probe PRIVATE
         -Wl,--wrap=sqlite3_open_v2 -Wl,--wrap=sqlite3_backup_step
         -Wl,--wrap=linkat -Wl,--wrap=fsync -Wl,--wrap=fstatat -Wl,--wrap=unlinkat
-        -Wl,--wrap=read)
+        -Wl,--wrap=read -Wl,--wrap=write)
+    add_executable(passwall_v2_backup_worker_tests tests/test_v2_backup_worker.cpp
+        src/services/vault_v2_session.cpp src/services/v2_backup_authority.cpp
+        src/storage/vault_v2_content.cpp src/core/crypto_engine.cpp)
+    target_link_libraries(passwall_v2_backup_worker_tests PRIVATE GTest::gtest Qt6::Core
+        passwall_vault_snapshot passwall_v2_core passwall_backup_publication_verifier passwall_backup_driver)
+    target_compile_definitions(passwall_v2_backup_worker_tests PRIVATE
+        V2_REAL_WORKER="$<TARGET_FILE:passwall_backup_worker>"
+        V2_PROBE_WORKER="$<TARGET_FILE:passwall_backup_worker_probe>")
+    target_link_options(passwall_v2_backup_worker_tests PRIVATE
+        -Wl,--wrap=_ZN8QProcess4killEv -Wl,--wrap=_ZN8QProcess9terminateEv)
+    add_dependencies(passwall_v2_backup_worker_tests passwall_backup_worker passwall_backup_worker_probe)
+    gtest_discover_tests(passwall_v2_backup_worker_tests)
+    add_executable(passwall_v2_backup_coordinator_tests tests/test_v2_backup_coordinator.cpp
+        src/services/credential_service.cpp src/services/vault_key_service.cpp src/core/crypto_engine.cpp)
+    target_link_libraries(passwall_v2_backup_coordinator_tests PRIVATE
+        passwall_automatic_backup passwall_backup_series_rotation GTest::gtest PkgConfig::SODIUM)
+    target_compile_definitions(passwall_v2_backup_coordinator_tests PRIVATE
+        V2_COORD_REAL_WORKER="$<TARGET_FILE:passwall_backup_worker>"
+        V2_COORD_PROBE_WORKER="$<TARGET_FILE:passwall_backup_worker_probe>")
+    add_dependencies(passwall_v2_backup_coordinator_tests passwall_backup_worker passwall_backup_worker_probe)
+    gtest_discover_tests(passwall_v2_backup_coordinator_tests)
     add_executable(passwall_backup_tests tests/test_backup_job.cpp
         src/core/crypto_engine.cpp src/services/vault_key_service.cpp
         src/services/vault_lifecycle_service.cpp src/services/credential_service.cpp)
@@ -451,10 +534,13 @@ add_executable(passwall_app
     src/native/native_bridge_server.cpp
 )
 
+target_sources(passwall_app PRIVATE $<TARGET_OBJECTS:passwall_restore_authorization>)
 target_include_directories(passwall_app PRIVATE src)
 target_compile_definitions(passwall_app PRIVATE PASSWALL_VERSION="${PROJECT_VERSION}")
 
+target_sources(passwall_app PRIVATE src/services/vault_v2_session.cpp src/storage/vault_v2_content.cpp)
 target_link_libraries(passwall_app PRIVATE
+    passwall_v2_core
     passwall_vault_preferences
     Qt6::Widgets
     Qt6::Network
@@ -484,8 +570,11 @@ add_executable(passwall_gui_tests
     src/native/native_bridge_server.hpp
     src/native/native_bridge_server.cpp
 )
+target_sources(passwall_gui_tests PRIVATE $<TARGET_OBJECTS:passwall_restore_authorization>)
 target_include_directories(passwall_gui_tests PRIVATE src)
-target_compile_definitions(passwall_gui_tests PRIVATE PASSWALL_GUI_TESTING)
+# Transitional, historical fixture binary: no production V1 fallback.
+# R5c must migrate these backup/restore fixtures to the authenticated V2 path.
+target_compile_definitions(passwall_gui_tests PRIVATE PASSWALL_GUI_TESTING PASSWALL_R5_LEGACY_GUI_FIXTURE)
 target_link_libraries(passwall_gui_tests PRIVATE
     passwall_vault_preferences
     GTest::gtest
@@ -499,6 +588,7 @@ gtest_discover_tests(passwall_gui_tests
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(passwall_app PRIVATE passwall_linux_session)
+    add_dependencies(passwall_app passwall_backup_worker passwall_restore_worker)
     target_link_libraries(passwall_gui_tests PRIVATE passwall_linux_session)
     foreach(gui_target passwall_app passwall_gui_tests)
         target_sources(${gui_target} PRIVATE src/gui/main_window_export.cpp
@@ -506,7 +596,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             src/gui/vault_restore_dialog.hpp src/gui/vault_restore_dialog.cpp
             src/gui/vault_restore_controller.hpp src/gui/vault_restore_controller.cpp)
         target_sources(${gui_target} PRIVATE
-            src/gui/vault_recovery_controller.hpp src/gui/vault_recovery_controller.cpp
             src/gui/generational_backup_status_controller.hpp
             src/gui/generational_backup_status_controller.cpp
             src/services/generational_backup_rotation_controller.hpp
@@ -517,7 +606,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             passwall_restore_driver
             passwall_backup_series_rotation
             passwall_global_backup_preferences_gui)
-        add_dependencies(${gui_target} passwall_backup_worker passwall_restore_worker)
+        if(gui_target STREQUAL "passwall_gui_tests")
+            add_dependencies(${gui_target} passwall_backup_worker passwall_restore_worker)
+        endif()
     endforeach()
     target_sources(passwall_gui_tests PRIVATE
         tests/test_manual_vault_export.cpp
@@ -536,12 +627,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(passwall_gui_tests PRIVATE
         -Wl,--wrap=_ZN8passwall8services10RestoreJob17siblingWorkerPathEv
         -Wl,--wrap=_ZN8passwall8services10RestoreJob22siblingApplicationPathEv
-        -Wl,--wrap=fsync -Wl,--wrap=send)
+        -Wl,--wrap=fsync -Wl,--wrap=send -Wl,--wrap=open)
     target_compile_definitions(passwall_gui_tests PRIVATE
         EXPORT_FAKE_WORKER="$<TARGET_FILE:passwall_fake_backup_worker>")
     target_link_options(passwall_gui_tests PRIVATE
         -Wl,--wrap=_ZN8passwall8services9BackupJob17siblingWorkerPathEv
-        -Wl,--wrap=_ZN8passwall8services9BackupJob5startERK7QStringS4_
+        -Wl,--wrap=_ZN8passwall8services9BackupJob13startReservedERK7QStringS4_NS_7storage19VaultOperationGuardESt8functionIFvRNS0_12BackupResultERKS6_EESt8optionalINS0_25SnapshotDirectoryIdentityEE
         -Wl,--wrap=_ZN8QProcess4killEv -Wl,--wrap=_ZN8QProcess9terminateEv)
     add_executable(passwall_instance_probe tests/linux_instance_probe.cpp)
     target_link_libraries(passwall_instance_probe PRIVATE passwall_linux_session Qt6::Network)
@@ -556,8 +647,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # sans point d'injection dans l'interface du service de production.
     target_link_options(passwall_gui_tests PRIVATE
         -Wl,--wrap=sodium_memzero
-        -Wl,--wrap=_ZN8passwall8services21VaultLifecycleService11createVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES9_RNS_4core12SecureBufferERS7_
-        -Wl,--wrap=_ZN8passwall8services21VaultLifecycleService11unlockVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES9_RNS_4core12SecureBufferERS7_)
+        -Wl,--wrap=sodium_mprotect_noaccess
+        -Wl,--wrap=sqlite3_exec
+        -Wl,--wrap=_ZN8passwall8services21VaultLifecycleService11createVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt17basic_string_viewIcS5_ERNS_4core12SecureBufferERS7_PNS0_17VaultFileIdentityE
+        -Wl,--wrap=_ZN8passwall8services21VaultLifecycleService11unlockVaultERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt17basic_string_viewIcS5_ERNS_4core12SecureBufferERS7_PNS0_17VaultFileIdentityE)
 
     # Security checks reject group/other-writable restoration executables.
     # Build artifacts and installed production binaries therefore receive an
@@ -573,15 +666,65 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             VERBATIM)
     endfunction()
     foreach(target passwall_app passwall_restore_worker
-            passwall_restore_worker_test passwall_restore_job_tests passwall_gui_tests)
+            passwall_restore_worker_test passwall_restore_job_tests passwall_gui_tests passwall_replacement_tests)
         passwall_secure_executable(${target})
     endforeach()
 
-    install(TARGETS passwall_app passwall_restore_worker
+    # The aggregate test build must also provide both inspected binaries.
+    add_dependencies(passwall_restore_job_tests passwall_app)
+    add_test(NAME RestoreProductionCompositionTest.NoHistoricalLiveTransitions
+        COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+            "-DAPP=$<TARGET_FILE:passwall_app>" "-DWORKER=$<TARGET_FILE:passwall_restore_worker>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_restore_production_composition.cmake")
+
+    add_test(NAME RestoreProductionCompositionTest.InstrumentedGuiAndWorkerUseTransientIssuer
+        COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+            "-DAPP=$<TARGET_FILE:passwall_gui_tests>" "-DWORKER=$<TARGET_FILE:passwall_restore_worker_test>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_restore_production_composition.cmake")
+
+    add_test(NAME RestoreProductionCompositionTest.DirectEngineUsesTransientIssuer
+        COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+            "-DAPP=$<TARGET_FILE:passwall_replacement_tests>" "-DWORKER=$<TARGET_FILE:passwall_restore_worker_test>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_restore_production_composition.cmake")
+
+    add_test(NAME ProductionAdmissionCompositionTest.NoHistoricalRegistryAdmission
+        COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+            "-DAPP=$<TARGET_FILE:passwall_app>" "-DWORKER=$<TARGET_FILE:passwall_restore_worker>"
+            "-DBACKUP=$<TARGET_FILE:passwall_backup_worker>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_production_admission_composition.cmake")
+    add_test(NAME ProductionAdmissionCompositionTest.UnifiedGuiAdmission
+        COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}"
+            "-DAPP=$<TARGET_FILE:passwall_gui_tests>" "-DWORKER=$<TARGET_FILE:passwall_restore_worker_test>"
+            "-DBACKUP=$<TARGET_FILE:passwall_backup_worker>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_production_admission_composition.cmake")
+    add_dependencies(passwall_production_admission_tests passwall_app passwall_restore_worker passwall_backup_worker)
+
+    # R5b is not distributable; historical restoration worker is not installed.
+    install(TARGETS passwall_app
         RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
         PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
             GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 endif()
+
+# Integration tests build the same V2 GUI sources and libraries as the app,
+# without PASSWALL_GUI_TESTING or the legacy fixture switch.
+get_target_property(v2_gui_sources passwall_app SOURCES)
+list(REMOVE_ITEM v2_gui_sources src/gui/main.cpp "${CMAKE_CURRENT_SOURCE_DIR}/src/gui/main.cpp")
+get_target_property(v2_gui_libs passwall_app LINK_LIBRARIES)
+add_executable(passwall_v2_gui_tests ${v2_gui_sources} tests/test_vault_v2_gui.cpp)
+target_include_directories(passwall_v2_gui_tests PRIVATE src tests)
+target_link_libraries(passwall_v2_gui_tests PRIVATE ${v2_gui_libs} GTest::gtest)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_dependencies(passwall_v2_gui_tests passwall_backup_worker passwall_restore_worker_test)
+    target_compile_definitions(passwall_v2_gui_tests PRIVATE
+        V2_GUI_RESTORE_WORKER="$<TARGET_FILE:passwall_restore_worker_test>")
+    # Only the test target substitutes its own trusted test executable paths.
+    # The GUI control flow (including startup-only admission) remains V2.
+    target_link_options(passwall_v2_gui_tests PRIVATE
+        -Wl,--wrap=_ZN8passwall8services10RestoreJob17siblingWorkerPathEv
+        -Wl,--wrap=_ZN8passwall8services10RestoreJob22siblingApplicationPathEv)
+endif()
+gtest_discover_tests(passwall_v2_gui_tests)
 
 # Hôte natif de communication avec Firefox
 add_executable(passwall_native_host
@@ -592,7 +735,6 @@ add_executable(passwall_native_host
 target_include_directories(passwall_native_host PRIVATE src)
 
 target_link_libraries(passwall_native_host PRIVATE
-    nlohmann_json::nlohmann_json
     PkgConfig::SODIUM
 )
 
@@ -604,16 +746,13 @@ add_executable(passwall_native_host_tests
 )
 target_include_directories(passwall_native_host_tests PRIVATE src)
 target_link_libraries(passwall_native_host_tests PRIVATE
-    GTest::gtest_main
-    nlohmann_json::nlohmann_json
+    GTest::gtest
     PkgConfig::SODIUM
 )
 target_link_options(passwall_native_host_tests PRIVATE
-    -Wl,--wrap=open
-    -Wl,--wrap=dup2
     -Wl,--wrap=access
-    -Wl,--wrap=fork
-    -Wl,--wrap=execl
+    -Wl,--wrap=posix_spawn_file_actions_addopen
+    -Wl,--wrap=posix_spawn
 )
 gtest_discover_tests(passwall_native_host_tests)
 
@@ -649,6 +788,8 @@ endif()
 # target below; CTest registration is unchanged.
 set(PASSWALL_CTEST_TARGETS
     passwall_tests
+    passwall_v2_tests
+    passwall_v2_gui_tests
     passwall_preferences_tests
     passwall_global_backup_preferences_tests
     passwall_global_backup_preferences_gui_tests
@@ -664,11 +805,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         passwall_backup_series_rotation_tests
         passwall_restore_job_tests
         passwall_replacement_tests
+        passwall_production_admission_tests
         passwall_automatic_backup_tests
         passwall_backup_tests
+        passwall_v2_backup_worker_tests
+        passwall_v2_backup_coordinator_tests
         passwall_dirty_tracking_tests
         passwall_session_lock_tests)
     list(APPEND PASSWALL_TEST_SUPPORT_TARGETS
+        passwall_restore_worker
+        passwall_backup_worker
         passwall_restore_worker_test
         passwall_restore_issuer_probe
         passwall_fake_backup_worker

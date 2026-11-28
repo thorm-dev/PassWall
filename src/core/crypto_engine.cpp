@@ -7,6 +7,7 @@
 #include <utility>
 #include <limits>
 #include <stdexcept>
+#include <cstdlib>
 
 namespace passwall::core {
 
@@ -14,51 +15,110 @@ SecureBuffer::SecureBuffer(std::size_t size) : size_(size)
 {
     if (size_ == 0)
         return;
+    if (sodium_init() < 0) throw std::bad_alloc();
     data_ = static_cast<unsigned char*>(sodium_malloc(size_));
     if (data_ == nullptr)
     {
         size_ = 0;
         throw std::bad_alloc();
     }
+    // sodium_malloc may succeed even when its internal mlock fails. Do not
+    // return this allocation to a caller until locking has been confirmed.
+    if (sodium_mlock(data_, size_) != 0)
+    {
+        sodium_memzero(data_, size_);
+        sodium_free(data_);
+        data_ = nullptr;
+        size_ = 0;
+        throw MemoryProtectionError();
+    }
     sodium_memzero(data_, size_);
+}
+
+void SecureBuffer::release() const noexcept
+{
+    if (data_ != nullptr) {
+        // sodium_memzero must not write through a read-only/noaccess mapping.
+        // If even cleanup cannot obtain write permission, stop immediately;
+        // neither a successful wipe nor continuing safely can be asserted.
+        if ((sealed_ || borrowed_) && sodium_mprotect_readwrite(data_) != 0)
+            std::abort();
+        sodium_memzero(data_, size_);
+        sodium_free(data_);
+    }
+    data_ = nullptr;
+    size_ = 0;
+    sealed_ = false;
+    borrowed_ = false;
 }
 
 SecureBuffer::~SecureBuffer()
 {
-    if (data_ != nullptr)
-    {
-        sodium_memzero(data_, size_);
-        sodium_free(data_);
-    }
+    if (borrowed_) std::abort(); // a live loan must never outlive its owner
+    release();
 }
 
-SecureBuffer::SecureBuffer(SecureBuffer&& other) noexcept : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0))
+SecureBuffer::SecureBuffer(SecureBuffer&& other) noexcept
 {
+    if (other.borrowed_) std::abort();
+    data_ = std::exchange(other.data_, nullptr);
+    size_ = std::exchange(other.size_, 0);
+    sealed_ = std::exchange(other.sealed_, false);
 }
 
 SecureBuffer& SecureBuffer::operator=(SecureBuffer&& other) noexcept
 {
-    if (this != &other)
-    {
-        if (data_ != nullptr)
-        {
-            sodium_memzero(data_, size_);
-            sodium_free(data_);
-        }
+    if (this != &other) {
+        if (borrowed_ || other.borrowed_) std::abort();
+        release();
         data_ = std::exchange(other.data_, nullptr);
         size_ = std::exchange(other.size_, 0);
+        sealed_ = std::exchange(other.sealed_, false);
     }
     return *this;
 }
 
+bool SecureBuffer::seal() noexcept
+{
+    if (empty() || borrowed_) return false;
+    if (sealed_) return true;
+    sealed_ = true;
+    if (sodium_mprotect_noaccess(data_) == 0) return true;
+    release();
+    return false;
+}
+
+bool SecureBuffer::beginAccess(bool writable) const noexcept
+{
+    if (empty() || borrowed_) return false;
+    borrowed_ = true;
+    const int result = writable ? sodium_mprotect_readwrite(data_)
+                                : sodium_mprotect_readonly(data_);
+    if (result == 0) return true;
+    release();
+    return false;
+}
+
+bool SecureBuffer::endAccess() const noexcept
+{
+    const int result = sealed_ ? sodium_mprotect_noaccess(data_)
+                               : sodium_mprotect_readwrite(data_);
+    if (result != 0) {
+        release();
+        return false;
+    }
+    borrowed_ = false;
+    return true;
+}
+
 unsigned char* SecureBuffer::data() noexcept
 {
-    return data_;
+    return sealed_ || borrowed_ ? nullptr : data_;
 }
 
 const unsigned char* SecureBuffer::data() const noexcept
 {
-    return data_;
+    return sealed_ || borrowed_ ? nullptr : data_;
 }
 
 std::size_t SecureBuffer::size() const noexcept
@@ -76,7 +136,7 @@ bool CryptoEngine::initialize() noexcept
     return sodium_init() >= 0;
 }
 
-bool CryptoEngine::generateKey(Key& key) noexcept
+bool CryptoEngine::generateKey(std::span<unsigned char, KeySize> key) noexcept
 {
     if (!initialize())
     {
@@ -87,7 +147,7 @@ bool CryptoEngine::generateKey(Key& key) noexcept
     return true;
 }
 
-CryptoError CryptoEngine::deriveKey(std::span<const unsigned char> password, const Salt& salt, std::uint64_t operationsLimit, std::size_t memoryLimit, Key& key) noexcept
+CryptoError CryptoEngine::deriveKey(std::span<const unsigned char> password, const Salt& salt, std::uint64_t operationsLimit, std::size_t memoryLimit, std::span<unsigned char, KeySize> key) noexcept
 {
     sodium_memzero(key.data(), key.size());
     if (!initialize())
@@ -227,6 +287,10 @@ CryptoError CryptoEngine::decrypt(
             return CryptoError::DecryptionFailed;
         plaintext = std::move(candidate);
         return CryptoError::None;
+    }
+    catch (const MemoryProtectionError&)
+    {
+        return CryptoError::MemoryProtectionFailed;
     }
     catch (const std::bad_alloc&)
     {

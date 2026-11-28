@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/crypto_engine.hpp"
 #include <sodium.h>
 
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <utility>
 
 
 namespace passwall::core {
@@ -23,10 +25,10 @@ class PasswordGenerator {
 public:
     [[nodiscard]] static bool generate(
         const PasswordOptions& options,
-        std::string& output,
+        SecureBuffer& output,
         std::string& error)
     {
-        output.clear();
+        output = SecureBuffer(0);
         error.clear();
 
         constexpr std::size_t MinLength = 8;
@@ -78,31 +80,33 @@ public:
             allCharacters += set;
         }
 
-        output.reserve(options.length);
-
+        SecureBuffer candidate(0);
+        try {
+            candidate = SecureBuffer(options.length);
+        } catch (const MemoryProtectionError&) {
+            error = "Le système refuse de verrouiller la mémoire sensible.";
+            return false;
+        } catch (const std::bad_alloc&) {
+            error = "Impossible d'allouer la mémoire sécurisée.";
+            return false;
+        }
+        auto* bytes = candidate.data();
+        std::size_t written = 0;
         // Garantit au moins un caractère de chaque type sélectionné.
         for (const auto& set : selectedSets) {
-            const auto index = randombytes_uniform(
-                static_cast<std::uint32_t>(set.size()));
-
-            output.push_back(set[index]);
+            const auto index = randombytes_uniform(static_cast<std::uint32_t>(set.size()));
+            bytes[written++] = static_cast<unsigned char>(set[index]);
         }
-
-        // Complète le mot de passe avec des caractères aléatoires.
-        while (output.size() < options.length) {
-            const auto index = randombytes_uniform(
-                static_cast<std::uint32_t>(allCharacters.size()));
-
-            output.push_back(allCharacters[index]);
+        while (written < options.length) {
+            const auto index = randombytes_uniform(static_cast<std::uint32_t>(allCharacters.size()));
+            bytes[written++] = static_cast<unsigned char>(allCharacters[index]);
         }
-
-        // Mélange les caractères sans biais modulo.
-        for (std::size_t i = output.size(); i > 1; --i) {
-            const auto j = static_cast<std::size_t>(
-                randombytes_uniform(static_cast<std::uint32_t>(i)));
-
-            std::swap(output[i - 1], output[j]);
+        // Mélange sans biais modulo, dans le buffer protégé.
+        for (std::size_t i = written; i > 1; --i) {
+            const auto j = static_cast<std::size_t>(randombytes_uniform(static_cast<std::uint32_t>(i)));
+            std::swap(bytes[i - 1], bytes[j]);
         }
+        output = std::move(candidate);
 
         return true;
     }

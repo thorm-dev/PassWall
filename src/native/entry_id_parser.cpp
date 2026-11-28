@@ -49,3 +49,19 @@ bool parseCanonicalEntryId(
 }
 
 } // namespace passwall::native
+
+namespace passwall::native {
+bool parseCanonicalEntryId(std::string_view text, models::EntryId& entryId) noexcept
+{
+    if (text.size() != models::EntryIdSize * 2) return false;
+    models::EntryId parsed{};
+    for (std::size_t i = 0; i < parsed.size(); ++i) {
+        const int hi = hexNibble(QChar::fromLatin1(text[i * 2]));
+        const int lo = hexNibble(QChar::fromLatin1(text[i * 2 + 1]));
+        if (hi < 0 || lo < 0) return false;
+        parsed[i] = static_cast<unsigned char>((hi << 4) | lo);
+    }
+    entryId = parsed;
+    return true;
+}
+}

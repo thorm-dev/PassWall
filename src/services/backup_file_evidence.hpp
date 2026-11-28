@@ -6,18 +6,22 @@
 
 namespace passwall::services {
 // Evidence about encrypted bytes only. Not a MAC, nor a defence against a
-// malicious process with the same UID. Empty birth/mount evidence is readable
-// for portability but NEVER grants automatic deletion permission.
+// malicious process with the same UID. Birth time may be absent on removable
+// filesystems. Its absence does not invalidate a confirmed copy but NEVER
+// grants automatic deletion permission.
+// Missing mount identity remains insufficient for either operation.
 struct BackupFileEvidence {
     quint64 device = 0, inode = 0, size = 0, mount = 0;
     quint64 directoryDevice = 0, directoryInode = 0, directoryMount = 0;
     QString birth, modified, changed, directoryBirth;
     QByteArray sha256;
     bool operator==(const BackupFileEvidence&) const = default;
-    [[nodiscard]] bool permitsDeletion() const noexcept {
+    [[nodiscard]] bool permitsPublication() const noexcept {
         return inode && size && mount && directoryInode && directoryMount
-            && !birth.isEmpty() && !directoryBirth.isEmpty()
             && !modified.isEmpty() && !changed.isEmpty() && sha256.size() == 32;
+    }
+    [[nodiscard]] bool permitsDeletion() const noexcept {
+        return permitsPublication() && !birth.isEmpty() && !directoryBirth.isEmpty();
     }
 };
 

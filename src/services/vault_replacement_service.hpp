@@ -14,7 +14,7 @@ enum class ReplacementOutcome {
     Replaced
 };
 enum class ReplacementCheckpoint {
-    BeforeWork, SourceAuthenticated, PrecautionCreated, CandidateStaged,
+    BeforeWork, SourceAuthenticated, CandidateStaged,
     BeforeArm, Armed, BeforeExchange, AfterExchange, AfterDirectorySync
 };
 // Synchronous/non-owning. No secret is exposed. Must not throw. A true return
@@ -28,20 +28,8 @@ struct ReplacementResult {
     ReplacementOutcome outcome = ReplacementOutcome::NotReplaced;
     bool sourceAuthenticationFailed = false; // Master-key rejection; no diagnostic-text parsing by supervisor.
     ReplacementFinalizationResult finalization;
-    SnapshotResult precaution;
     QString operationId;
     QString recoveryArtifact;
     QString diagnostic;
 };
-enum class ReplacementRecoveryAction { Inspect, FinalizeExchanged, AbandonPrepared };
-enum class ReplacementLayout {
-    Unrecognized, PreparedIntact, ArmedBeforeExchange, ArmedAfterExchange,
-    IdentityConfirmed, Resolved, AbandonmentPending, Abandoned
-};
-struct ReplacementRecoveryResult {
-    ReplacementLayout layout = ReplacementLayout::Unrecognized;
-    ReplacementFinalizationResult finalization;
-    QString diagnostic;
-};
-
 } // namespace passwall::services

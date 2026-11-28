@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <vector>
+#include <functional>
 
 namespace passwall::native {
 
@@ -20,6 +21,7 @@ enum class VaultAccessResult {
     Locked,
     SessionChanged,
     NotFound,
+    MemoryProtectionFailed, // new allocation refused, not a revoked session key
     Failed
 };
 
@@ -27,8 +29,8 @@ enum class VaultAccessResult {
 // coffre. Cette interface n'expose ni le chemin SQLite ni la clé de données.
 //
 // Contrats de sortie :
-// - copySummaries() ne retourne que des CredentialSummary. Si le résultat
-//   n'est pas Success, output doit être vide.
+// - visitSummaries() prête un résumé à la fois, uniquement pendant le callback.
+//   Le consommateur ne publie aucun résultat si le parcours échoue.
 // - loadCredential() ne retourne un Credential complet que pour Success. Si
 //   le résultat n'est pas Success, output doit être nettoyé et vide.
 // - Les objets placés dans les sorties sont détenus par l'appelant. Ils ne
@@ -42,9 +44,8 @@ enum class VaultAccessResult {
 // du coffre, ni modifier l'état pendant un appel. Une future implémentation
 // multi-thread devra sérialiser ces opérations et conserver le lease valide
 // jusqu'à la mise en file de la réponse par le transport. Le processeur
-// vérifie le lease une dernière fois après avoir construit une réponse secrète;
-// le futur adaptateur et le transport devront étendre cette garantie jusqu'à
-// l'écriture effective sur le socket.
+// vérifie le lease avant publication ; le bridge revalide la génération
+// avant chaque segment envoyé au noyau.
 //
 // Les erreurs opérationnelles attendues sont retournées par VaultAccessResult.
 // Le processeur contient néanmoins les exceptions afin qu'elles ne traversent
@@ -58,9 +59,15 @@ public:
     [[nodiscard]] virtual bool isLeaseCurrent(
         const VaultLease& lease) const noexcept = 0;
 
-    [[nodiscard]] virtual VaultAccessResult copySummaries(
-        const VaultLease& lease,
-        std::vector<models::CredentialSummary>& output) = 0;
+    using SummaryVisitor = std::function<bool(const models::CredentialSummaryView&)>;
+    [[nodiscard]] virtual VaultAccessResult visitSummaries(
+        const VaultLease& lease, const SummaryVisitor& visitor) = 0;
+
+    // Selection and full record must come from the same authenticated view.
+    // The predicate sees a borrowed summary; on refusal no secret escapes.
+    [[nodiscard]] virtual VaultAccessResult loadCredentialIf(
+        const VaultLease& lease, const models::EntryId& entryId,
+        const SummaryVisitor& predicate, models::Credential& output) = 0;
 
     [[nodiscard]] virtual VaultAccessResult loadCredential(
         const VaultLease& lease,

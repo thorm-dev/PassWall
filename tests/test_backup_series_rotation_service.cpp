@@ -23,11 +23,22 @@
 #include <string>
 #include <utility>
 #include <sys/stat.h>
+#include <sys/vfs.h>
+#include <linux/magic.h>
 #include <unistd.h>
 
 namespace {
 thread_local int failManagedUnlinkOnCall = 0;
 thread_local bool failNextDirectorySync = false;
+thread_local long filesystemOverride = 0;
+}
+
+extern "C" int __real_fstatfs(int, struct statfs*);
+extern "C" int __wrap_fstatfs(int fd, struct statfs* status)
+{
+    const int code = __real_fstatfs(fd, status);
+    if (code == 0 && filesystemOverride) status->f_type = filesystemOverride;
+    return code;
 }
 
 extern "C" int __real_unlinkat(int, const char*, int);
@@ -290,6 +301,25 @@ TEST_F(BackupSeriesRotationServiceTest, PublicationVerifierProducesStableByteEvi
     EXPECT_NE(second.sha256, first.sha256);
     EXPECT_EQ(second.sha256, digest(path));
     EXPECT_EQ(second.size, first.size + 7);
+}
+
+TEST_F(BackupSeriesRotationServiceTest, PublicationVerifierAdmitsFatAndExfatButNotNetworkFilesystem)
+{
+    const QString path = copyBackup(0);
+    BackupFileEvidence evidence;
+    QString error;
+    for (long type : {static_cast<long>(MSDOS_SUPER_MAGIC), static_cast<long>(EXFAT_SUPER_MAGIC)}) {
+        filesystemOverride = type;
+        const bool ok = BackupPublicationVerifier::inspectEncryptedFile(path, evidence, error);
+        filesystemOverride = 0;
+        ASSERT_TRUE(ok) << error.toStdString();
+        EXPECT_EQ(evidence.sha256, digest(path));
+    }
+    filesystemOverride = NFS_SUPER_MAGIC;
+    const bool ok = BackupPublicationVerifier::inspectEncryptedFile(path, evidence, error);
+    filesystemOverride = 0;
+    EXPECT_FALSE(ok);
+    EXPECT_EQ(evidence, BackupFileEvidence{});
 }
 
 TEST_F(BackupSeriesRotationServiceTest, PublicationVerifierClearsEvidenceOnCancellationOrLink)

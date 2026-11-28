@@ -1,3 +1,4 @@
+#include "storage/vault_file_checks.hpp"
 #include "services/backup_series_inspector.hpp"
 
 #include "services/backup_series_identity.hpp"
@@ -319,8 +320,7 @@ bool inspectCandidate(const BackupSeriesInspectionRequest& request,
             systemDiagnostic(QStringLiteral("Identité du candidat inaccessible")));
         return false;
     }
-    if (!S_ISREG(before.st_mode) || before.st_uid != ::geteuid()
-        || before.st_nlink != 1 || (before.st_mode & 07777) != 0600
+    if (!storage::privateVaultFile(before, storage::VaultFileMode::Writable)
         || before.st_size <= 0) {
         addAmbiguity(result, name, QStringLiteral(
             "Objet canonique non régulier, lié ou doté de permissions incompatibles."));

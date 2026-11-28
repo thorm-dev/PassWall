@@ -1,6 +1,10 @@
 #include "gui/main_window.hpp"
 #include "services/vault_lifecycle_service.hpp"
 #include "services/vault_preferences_store.hpp"
+#ifdef Q_OS_LINUX
+#include "services/automatic_backup_coordinator.hpp"
+#include "services/credential_service.hpp"
+#endif
 
 #include <gtest/gtest.h>
 #include <QApplication>
@@ -10,6 +14,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLineEdit>
+#include <QLockFile>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSettings>
@@ -30,7 +35,11 @@ protected:
     {
         window.reset();
         QApplication::processEvents();
-        window = MainWindow::createForHistoricalTests();
+#ifdef Q_OS_LINUX
+        window = MainWindow::createForGenerationalTests();
+#else
+        window = std::make_unique<MainWindow>();
+#endif
         window->setLifecycleProtectionValidator([] { return true; }, [] {});
         window->setLifecycleProtectionAvailable(true);
     }
@@ -63,6 +72,50 @@ protected:
         ASSERT_NE(edit, nullptr);
         edit->setText(value);
     }
+#ifdef Q_OS_LINUX
+    void invalidateOrdinaryBackupPreferences()
+    {
+        QSettings settings("PassWall", "PassWall");
+        const QJsonObject record{{"backup", QJsonObject{{"automatic", "invalid"},
+            {"directory", 7}, {"retainedVersions", "invalid"}}}};
+        const QJsonObject root{{"version", 1}, {"vaults", QJsonArray{record}}};
+        settings.setValue("vaultRegistry/data", QJsonDocument(root).toJson(QJsonDocument::Compact));
+        settings.sync();
+        ASSERT_EQ(settings.status(), QSettings::NoError);
+    }
+    QByteArray obsoleteRegistryBytes()
+    {
+        QSettings settings("PassWall", "PassWall");
+        settings.setFallbacksEnabled(false);
+        settings.sync();
+        EXPECT_EQ(settings.status(), QSettings::NoError);
+        EXPECT_TRUE(settings.contains("vaultRegistry/data"));
+        return settings.value("vaultRegistry/data").toByteArray();
+    }
+    void expectTrackedCommit()
+    {
+        auto* coordinator = window->findChild<AutomaticBackupCoordinator*>("automaticBackupCoordinator");
+        ASSERT_NE(coordinator, nullptr);
+        ASSERT_EQ(coordinator->triggerMode(), BackupTriggerMode::Generational);
+        ASSERT_TRUE(window->acquireLease().unlocked);
+        EXPECT_EQ(coordinator->mutationGeneration(), 0U);
+        EXPECT_FALSE(coordinator->modificationGroupingPending());
+        EXPECT_EQ(window->findChild<QMessageBox*>("vaultRegistrationWarning"), nullptr);
+        passwall::core::SecureBuffer key(0);
+        std::string error;
+        VaultFileIdentity identity;
+        ASSERT_TRUE(VaultLifecycleService::unlockVault(path.toStdString(),
+            "fictitious-registry-master", key, error, &identity)) << error;
+        passwall::models::Credential credential;
+        credential.title = "Fictitious tracked CRUD";
+        credential.username = "fictitious-user";
+        credential.password = "fictitious-only-password";
+        ASSERT_TRUE(CredentialService::add(path.toStdString(), key, credential,
+            error, BackupTriggerMode::Generational, &identity)) << error;
+        EXPECT_EQ(coordinator->mutationGeneration(), 1U);
+        EXPECT_TRUE(coordinator->modificationGroupingPending());
+    }
+#endif
     void create()
     {
         click("createPageButton");
@@ -111,12 +164,9 @@ TEST_F(VaultPreferencesGuiTest, UnavailableLastPathIsNotPrefilledOrDeleted)
     ASSERT_TRUE(VaultLifecycleService::createVault(
         registered.toStdString(), "fictitious-registry-master", key, lifecycleError));
     key = passwall::core::SecureBuffer(0);
-    VaultRegistration registration;
-    QString registryError;
-    ASSERT_EQ(VaultPreferencesStore().recognizeOrRegister(
-        registered, registration, registryError), VaultRecognition::Registered);
     QSettings settings("PassWall", "PassWall");
-    const QByteArray registry = settings.value("vaultRegistry/data").toByteArray();
+    const QByteArray registry("opaque retired association");
+    settings.setValue("vaultRegistry/data", registry);
     const QString missing = directory.filePath("removed.db");
     settings.setValue("vault/lastPath", missing);
     settings.sync();
@@ -238,30 +288,25 @@ TEST_F(VaultPreferencesGuiTest, SuccessfulAuthenticationPublishesLastPath)
     EXPECT_EQ(settings.value("unrelated/value").toString(), "keep");
 }
 
-TEST_F(VaultPreferencesGuiTest, CreationRegistersDefaultsAndPreservesUnrelatedSettings)
+TEST_F(VaultPreferencesGuiTest, CreationDoesNotRegisterAndPreservesUnrelatedSettings)
 {
     create();
     EXPECT_TRUE(window->acquireLease().unlocked);
-    QVector<VaultRegistration> records;
-    QString error;
-    ASSERT_TRUE(VaultPreferencesStore().list(records, error)) << error.toStdString();
-    ASSERT_EQ(records.size(), 1);
-    EXPECT_EQ(records[0].file.path, path);
-    EXPECT_TRUE(records[0].backup == VaultBackupPreferences{});
     QSettings settings("PassWall", "PassWall");
+    settings.sync();
+    EXPECT_FALSE(settings.contains("vaultRegistry/data"));
     EXPECT_EQ(settings.value("security/autoLockMinutes").toInt(), 5);
     EXPECT_EQ(settings.value("unrelated/value").toString(), "keep");
     EXPECT_EQ(settings.value("vault/lastPath").toString(), path);
 }
 
-TEST_F(VaultPreferencesGuiTest, SuccessfulOpenRecognizesOriginalAndRegistersIndependentCopy)
+TEST_F(VaultPreferencesGuiTest, SuccessfulOpenOfOriginalAndIndependentCopyDoesNotCreateRegistry)
 {
     create();
-    VaultRegistration original;
+    VaultFileIdentity original;
     QString error;
-    ASSERT_EQ(VaultPreferencesStore().recognizeOrRegister(path, original, error), VaultRecognition::Recognized);
-    const VaultBackupPreferences preferences{true, directory.filePath("backups"), 4};
-    ASSERT_TRUE(VaultPreferencesStore().updatePreferences(original.localId, preferences, error));
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    ASSERT_TRUE(VaultPreferencesStore::inspectVault(path, original, error));
     click("lockVaultButton");
     field("unlockPathEdit", path);
     field("unlockPasswordEdit", "fictitious-registry-master");
@@ -274,37 +319,45 @@ TEST_F(VaultPreferencesGuiTest, SuccessfulOpenRecognizesOriginalAndRegistersInde
     field("unlockPasswordEdit", "fictitious-registry-master");
     click("unlockVaultButton");
     EXPECT_TRUE(window->acquireLease().unlocked);
-    QVector<VaultRegistration> records;
-    ASSERT_TRUE(VaultPreferencesStore().list(records, error));
-    ASSERT_EQ(records.size(), 2);
-    EXPECT_TRUE(records[0].backup == preferences);
-    EXPECT_TRUE(records[1].backup == VaultBackupPreferences{});
-    EXPECT_NE(records[0].localId, records[1].localId);
+    VaultFileIdentity observed;
+    ASSERT_TRUE(VaultPreferencesStore::inspectVault(copy, observed, error));
+    EXPECT_EQ(observed.vaultId, original.vaultId);
+    EXPECT_NE(observed.inode, original.inode);
+    QSettings settings("PassWall", "PassWall");
+    settings.sync();
+    EXPECT_FALSE(settings.contains("vaultRegistry/data"));
+    EXPECT_EQ(settings.value("vault/lastPath").toString(), copy);
 }
 
-TEST_F(VaultPreferencesGuiTest, OrdinaryReassociationIncidentPreservesSessionWithNonModalNotice)
+TEST_F(VaultPreferencesGuiTest, ObsoletePhysicalAssociationDoesNotBlockAuthenticatedSession)
 {
     create();
     click("lockVaultButton");
-    // Readable registry, no restoration fence: an ordinary association problem
-    // remains a modeless warning, unlike an unknown/corrupt recovery registry.
-    {
-        QSettings settings("PassWall", "PassWall");
-        auto root = QJsonDocument::fromJson(settings.value("vaultRegistry/data").toByteArray()).object();
-        auto records = root["vaults"].toArray(); ASSERT_EQ(records.size(), 1);
-        auto record = records[0].toObject(); auto file = record["file"].toObject();
-        file["inode"] = "0"; record["file"] = file; records[0] = record; root["vaults"] = records;
-        settings.setValue("vaultRegistry/data", QJsonDocument(root).toJson(QJsonDocument::Compact));
-        settings.sync();
-    }
+    QSettings settings("PassWall", "PassWall");
+    const QByteArray obsolete(R"({"version":1,"vaults":[{"file":{"inode":"0"}}]})");
+    settings.setValue("vaultRegistry/data", obsolete);
+    settings.sync();
     field("unlockPathEdit", path);
     field("unlockPasswordEdit", "fictitious-registry-master");
+    // An unexpected modal error would otherwise block the test indefinitely
+    // in offscreen mode. Report it as a failure, not as a successful dismissal.
+    QTimer dismiss;
+    QObject::connect(&dismiss, &QTimer::timeout, window.get(), [&] {
+        for (auto* message : window->findChildren<QMessageBox*>()) {
+            if (message->isVisible() && message->isModal()) {
+                ADD_FAILURE() << "Unexpected modal error: " << message->text().toStdString();
+                message->reject();
+            }
+        }
+    });
+    dismiss.start(5);
     click("unlockVaultButton");
+    dismiss.stop();
     EXPECT_TRUE(QFile::exists(path));
     EXPECT_TRUE(window->acquireLease().unlocked);
-    auto* warning = window->findChild<QMessageBox*>("vaultRegistrationWarning");
-    ASSERT_NE(warning, nullptr);
-    EXPECT_FALSE(warning->isModal());
+    EXPECT_EQ(window->findChild<QMessageBox*>("vaultRegistrationWarning"), nullptr);
+    settings.sync();
+    EXPECT_EQ(settings.value("vaultRegistry/data").toByteArray(), obsolete);
     auto* timer = window->findChild<QTimer*>("vaultInactivityTimer");
     ASSERT_NE(timer, nullptr);
     EXPECT_TRUE(timer->isActive());
@@ -313,6 +366,83 @@ TEST_F(VaultPreferencesGuiTest, OrdinaryReassociationIncidentPreservesSessionWit
     std::string error;
     EXPECT_TRUE(VaultLifecycleService::unlockVault(path.toStdString(), "fictitious-registry-master", key, error));
 }
+
+#ifdef Q_OS_LINUX
+TEST_F(VaultPreferencesGuiTest, GenerationalInactivityPreferenceIgnoresObsoleteRegistry)
+{
+    window.reset(); QApplication::processEvents();
+    QSettings settings("PassWall", "PassWall");
+    settings.setValue("security/autoLockMinutes", 0);
+    const QByteArray obsolete("invalid historical registry");
+    settings.setValue("vaultRegistry/data", obsolete); settings.sync();
+    QLockFile occupied(settings.fileName() + ".registry-lock"); ASSERT_TRUE(occupied.tryLock(0));
+    recreateWindow(); QApplication::processEvents();
+    auto* timer = window->findChild<QTimer*>("vaultInactivityTimer");
+    ASSERT_NE(timer, nullptr); EXPECT_EQ(timer->interval(), 60'000);
+    EXPECT_FALSE(window->acquireLease().unlocked);
+    auto* notice = window->findChild<QMessageBox*>("autoLockMigrationNotice");
+    ASSERT_NE(notice, nullptr); EXPECT_FALSE(notice->isModal());
+    EXPECT_FALSE(notice->text().contains("Enregistrement impossible"));
+    settings.sync(); EXPECT_EQ(settings.value("security/autoLockMinutes").toInt(), 1);
+    EXPECT_EQ(settings.value("vaultRegistry/data").toByteArray(), obsolete);
+    EXPECT_EQ(settings.value("unrelated/value").toString(), "keep");
+    EXPECT_TRUE(occupied.isLocked());
+}
+
+TEST_F(VaultPreferencesGuiTest, GenerationalUnlockTracksCommitDespiteLegacyRegistrationFailure)
+{
+    create();
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    click("lockVaultButton");
+    ASSERT_NO_FATAL_FAILURE(invalidateOrdinaryBackupPreferences());
+    const auto before = obsoleteRegistryBytes();
+    recreateWindow();
+    click("openPageButton");
+    field("unlockPathEdit", path);
+    field("unlockPasswordEdit", "fictitious-registry-master");
+    click("unlockVaultButton");
+    ASSERT_NO_FATAL_FAILURE(expectTrackedCommit());
+    EXPECT_EQ(obsoleteRegistryBytes(), before);
+    EXPECT_EQ(QSettings("PassWall", "PassWall").value("vault/lastPath").toString(), path);
+    EXPECT_EQ(QSettings("PassWall", "PassWall").value("unrelated/value").toString(), "keep");
+}
+
+TEST_F(VaultPreferencesGuiTest, GenerationalCreationTracksCommitDespiteLegacyRegistrationFailure)
+{
+    create();
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    click("lockVaultButton");
+    ASSERT_NO_FATAL_FAILURE(invalidateOrdinaryBackupPreferences());
+    const auto before = obsoleteRegistryBytes();
+    path = directory.filePath("new-independent.db");
+    recreateWindow();
+    create();
+    ASSERT_NO_FATAL_FAILURE(expectTrackedCommit());
+    EXPECT_EQ(obsoleteRegistryBytes(), before);
+    EXPECT_EQ(QSettings("PassWall", "PassWall").value("vault/lastPath").toString(), path);
+    EXPECT_EQ(QSettings("PassWall", "PassWall").value("unrelated/value").toString(), "keep");
+}
+
+TEST_F(VaultPreferencesGuiTest, LifecycleReturnsIdentityOnlyForSuccessfulAuthentication)
+{
+    passwall::core::SecureBuffer key(0);
+    std::string error;
+    VaultFileIdentity created, observed;
+    ASSERT_TRUE(VaultLifecycleService::createVault(path.toStdString(),
+        "fictitious-registry-master", key, error, &created)) << error;
+    ASSERT_EQ(created.path, path);
+    ASSERT_EQ(created.vaultId.size(), 16);
+    ASSERT_NE(created.device, 0U);
+    ASSERT_NE(created.inode, 0U);
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(path.toStdString(),
+        "fictitious-registry-master", key, error, &observed)) << error;
+    EXPECT_TRUE(observed == created);
+    EXPECT_FALSE(VaultLifecycleService::unlockVault(path.toStdString(),
+        "fictitious-wrong-master", key, error, &observed));
+    EXPECT_TRUE(observed == VaultFileIdentity{});
+    EXPECT_TRUE(key.empty());
+}
+#endif
 
 TEST_F(VaultPreferencesGuiTest, FailedAuthenticationDoesNotRegisterOrPublishSession)
 {
@@ -331,15 +461,13 @@ TEST_F(VaultPreferencesGuiTest, FailedAuthenticationDoesNotRegisterOrPublishSess
     dismiss.start(5);
     click("unlockVaultButton");
     EXPECT_FALSE(window->acquireLease().unlocked);
-    QVector<VaultRegistration> records;
-    QString error;
-    ASSERT_TRUE(VaultPreferencesStore().list(records, error));
-    EXPECT_TRUE(records.isEmpty());
     QSettings settings("PassWall", "PassWall");
+    settings.sync();
+    EXPECT_FALSE(settings.contains("vaultRegistry/data"));
     EXPECT_FALSE(settings.contains("vault/lastPath"));
 }
 
-TEST_F(VaultPreferencesGuiTest, CorruptIniRefusesCreationWithoutPublishingOrRewriting)
+TEST_F(VaultPreferencesGuiTest, CorruptIniDoesNotBlockCreationAndIsNotRewritten)
 {
     const QString settingsFile = QSettings("PassWall", "PassWall").fileName();
     const QByteArray invalid("[broken\nprivate-existing-setting=keep\n");
@@ -354,8 +482,8 @@ TEST_F(VaultPreferencesGuiTest, CorruptIniRefusesCreationWithoutPublishingOrRewr
     });
     dismiss.start(5);
     create();
-    EXPECT_FALSE(QFile::exists(path));
-    EXPECT_FALSE(window->acquireLease().unlocked);
+    EXPECT_TRUE(QFile::exists(path));
+    EXPECT_TRUE(window->acquireLease().unlocked);
     QFile file(settingsFile);
     ASSERT_TRUE(file.open(QIODevice::ReadOnly));
     EXPECT_EQ(file.readAll(), invalid);

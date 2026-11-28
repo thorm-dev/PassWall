@@ -1,3 +1,5 @@
+#include "secure_model_test_helpers.hpp"
+#include "native_request_test_helpers.hpp"
 #include "native/native_request_processor.hpp"
 #include "native/native_message_limits.hpp"
 
@@ -44,8 +46,8 @@ static_assert(std::is_same_v<
     decltype(std::declval<NativeRequestResponse&&>().takePayload()),
     SecureBuffer>);
 static_assert(std::is_same_v<
-    decltype(std::declval<const NativeRequestResponse&>().payloadView()),
-    std::span<const unsigned char>>);
+    decltype(std::declval<const NativeRequestResponse&>().readAccess()),
+    SecureBuffer::ReadAccess>);
 
 template <typename T>
 concept ExposesQByteArrayPayload = requires(const T& response) {
@@ -85,13 +87,10 @@ public:
                lease.generation == generation;
     }
 
-    VaultAccessResult copySummaries(
-        const VaultLease& lease,
-        std::vector<CredentialSummary>& output) override
+    VaultAccessResult visitSummaries(
+        const VaultLease& lease, const SummaryVisitor& visitor) override
     {
         ++copySummariesCalls;
-        output.clear();
-
         if (!isLeaseCurrent(lease)) {
             return VaultAccessResult::SessionChanged;
         }
@@ -100,7 +99,16 @@ public:
             return summariesResult;
         }
 
-        output = summaries;
+        for (std::size_t i = 0; i < syntheticCount; ++i) {
+            auto id = credential.id;
+            id[0] = static_cast<unsigned char>(i); id[1] = static_cast<unsigned char>(i >> 8);
+            if (!visitor({id, credential.version, credential.title, credential.url, credential.username}))
+                return VaultAccessResult::Failed;
+        }
+        for (const auto& summary : summaries) {
+            if (!visitor({summary.id, summary.version, summary.title, summary.url, summary.username}))
+                return VaultAccessResult::Failed;
+        }
         if (throwDuringCopySummaries) {
             throw std::runtime_error("copy summaries failure");
         }
@@ -108,6 +116,30 @@ public:
             ++generation;
         }
         return VaultAccessResult::Success;
+    }
+
+    VaultAccessResult loadCredentialIf(const VaultLease& lease,
+        const passwall::models::EntryId& id, const SummaryVisitor& predicate,
+        Credential& output) override
+    {
+        output.clear();
+        ++conditionalLoadCalls;
+        if (atomicOnly) {
+            if (!isLeaseCurrent(lease)) return VaultAccessResult::SessionChanged;
+            if (credential.id != id || !predicate({credential.id,credential.version,
+                credential.title,credential.url,credential.username})) return VaultAccessResult::NotFound;
+            output = passwall::test::clone(credential);
+            return VaultAccessResult::Success;
+        }
+        bool admitted = false;
+        const auto result = visitSummaries(lease, [&](const auto& summary) {
+            if (summary.id == id) admitted = predicate(summary);
+            return true;
+        });
+        if (result != VaultAccessResult::Success) return result;
+        if (!isLeaseCurrent(lease)) return VaultAccessResult::SessionChanged;
+        if (!admitted) return VaultAccessResult::NotFound;
+        return loadCredential(lease, id, output);
     }
 
     VaultAccessResult loadCredential(
@@ -129,7 +161,7 @@ public:
             return VaultAccessResult::NotFound;
         }
 
-        output = credential;
+        output = passwall::test::clone(credential);
         if (throwDuringLoadCredential) {
             throw std::runtime_error("load credential failure");
         }
@@ -164,6 +196,9 @@ public:
     bool changeGenerationDuringLoad = false;
     mutable int invalidateOnLeaseCheck = 0;
     mutable int leaseCurrentCalls = 0;
+    std::size_t syntheticCount = 0;
+    bool atomicOnly = false;
+    int conditionalLoadCalls = 0;
     int copySummariesCalls = 0;
     int loadCredentialCalls = 0;
 };
@@ -210,40 +245,20 @@ QJsonObject makeRequest(const QString& type, const QString& url)
 
 QJsonObject parseResponse(const NativeRequestResponse& response)
 {
-    EXPECT_TRUE(response.hasPayload());
-    if (!response.hasPayload()) {
-        return {};
-    }
-
-    const std::span<const unsigned char> bytes = response.payloadView();
-    QByteArray json(
-        reinterpret_cast<const char*>(bytes.data()),
-        static_cast<qsizetype>(bytes.size()));
-    QJsonParseError error;
-    const QJsonDocument document = QJsonDocument::fromJson(json, &error);
-
-    if (!json.isEmpty()) {
-        sodium_memzero(
-            json.data(), static_cast<std::size_t>(json.size()));
-        json.clear();
-    }
-
-    EXPECT_EQ(error.error, QJsonParseError::NoError);
-    EXPECT_TRUE(document.isObject());
-    return document.object();
+    return passwall::test::nativeResponse(response);
 }
 
 bool payloadContains(
     const NativeRequestResponse& response,
     std::string_view needle)
 {
-    const std::span<const unsigned char> bytes = response.payloadView();
-    const auto* needleBegin = reinterpret_cast<const unsigned char*>(
-        needle.data());
-
-    return std::search(
-        bytes.begin(), bytes.end(), needleBegin, needleBegin + needle.size())
-        != bytes.end();
+    auto access = response.readAccess();
+    if (!access) { ADD_FAILURE(); return false; }
+    const auto bytes = access.bytes().first(response.payloadSize());
+    const auto* needleBegin = reinterpret_cast<const unsigned char*>(needle.data());
+    const bool found = std::search(bytes.begin(), bytes.end(), needleBegin, needleBegin + needle.size()) != bytes.end();
+    EXPECT_TRUE(access.finish());
+    return found;
 }
 
 NativeRequestResponse handle(
@@ -251,7 +266,7 @@ NativeRequestResponse handle(
     const QJsonObject& request)
 {
     NativeRequestProcessor processor(vault);
-    return processor.handle(request);
+    return processor.handle(passwall::test::nativeRequest(request));
 }
 
 QJsonObject getCredentialRequest(const Credential& credential)
@@ -282,7 +297,7 @@ TEST(NativeRequestResponseTest, IsMoveOnlyAndTransfersThenWipesPayload)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
 
     NativeRequestResponse response = handle(
         vault, getCredentialRequest(vault.credential));
@@ -301,11 +316,17 @@ TEST(NativeRequestResponseTest, IsMoveOnlyAndTransfersThenWipesPayload)
     EXPECT_FALSE(movedResponse.hasSessionGeneration());
     EXPECT_FALSE(response.hasSessionGeneration());
     ASSERT_FALSE(transferred.empty());
-    EXPECT_TRUE(std::search(
-        transferred.data(), transferred.data() + transferred.size(),
-        reinterpret_cast<const unsigned char*>("secret-test"),
-        reinterpret_cast<const unsigned char*>("secret-test") + 11)
-        != transferred.data() + transferred.size());
+    ASSERT_TRUE(transferred.sealed());
+    EXPECT_EQ(transferred.data(), nullptr);
+    {
+        auto access = transferred.readAccess();
+        ASSERT_TRUE(bool(access));
+        const auto bytes = access.bytes();
+        EXPECT_TRUE(std::search(bytes.begin(), bytes.end(),
+            reinterpret_cast<const unsigned char*>("secret-test"),
+            reinterpret_cast<const unsigned char*>("secret-test") + 11) != bytes.end());
+        EXPECT_TRUE(access.finish());
+    }
 
     transferred = SecureBuffer(0);
     EXPECT_TRUE(transferred.empty());
@@ -322,8 +343,8 @@ TEST(NativeRequestProcessorTest, SearchesUnlockedVaultWithSummariesOnly)
 {
     FakeNativeVaultAccess vault;
     const Credential credential = makeCredential();
-    vault.summaries = {makeSummary(credential)};
-    vault.credential = credential;
+    vault.summaries = passwall::test::summaries(makeSummary(credential));
+    vault.credential = passwall::test::clone(credential);
 
     const auto response = handle(
         vault,
@@ -347,7 +368,7 @@ TEST(NativeRequestProcessorTest, RejectsUnsupportedRequestWithoutSecret)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
 
     const auto response = handle(vault, {{"type", "unknown_request"}});
     const QJsonObject json = parseResponse(response);
@@ -382,8 +403,8 @@ TEST(NativeRequestProcessorTest, SearchNeverReturnsPasswordOrNotes)
 {
     FakeNativeVaultAccess vault;
     const Credential credential = makeCredential();
-    vault.summaries = {makeSummary(credential)};
-    vault.credential = credential;
+    vault.summaries = passwall::test::summaries(makeSummary(credential));
+    vault.credential = passwall::test::clone(credential);
 
     const auto response = handle(
         vault,
@@ -407,12 +428,12 @@ TEST(NativeRequestProcessorTest, SearchesOnlyExactMatchingOrigin)
         2, "https://sub.example.com/login");
     const Credential otherDomain = makeCredential(
         3, "https://other.example/login");
-    vault.credential = matching;
-    vault.summaries = {
+    vault.credential = passwall::test::clone(matching);
+    vault.summaries = passwall::test::summaries(
         makeSummary(matching),
         makeSummary(subdomain),
         makeSummary(otherDomain)
-    };
+    );
 
     const auto response = handle(
         vault,
@@ -432,7 +453,7 @@ TEST(NativeRequestProcessorTest, GetsCredentialAfterMatchingSummaryAndOrigin)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
 
     QJsonObject request = makeRequest(
         "get_credential", "https://example.com/account");
@@ -449,6 +470,18 @@ TEST(NativeRequestProcessorTest, GetsCredentialAfterMatchingSummaryAndOrigin)
     EXPECT_EQ(vault.loadCredentialCalls, 1);
     EXPECT_TRUE(response.hasSessionGeneration());
     EXPECT_EQ(response.sessionGeneration(), vault.generation);
+}
+
+TEST(NativeRequestProcessorTest, FillUsesOneConditionalReadWithoutSeparateSummaryOrLoad)
+{
+    FakeNativeVaultAccess vault;
+    vault.atomicOnly = true;
+    vault.credential = makeCredential();
+    const auto json = parseResponse(handle(vault, getCredentialRequest(vault.credential)));
+    EXPECT_TRUE(json["ok"].toBool());
+    EXPECT_EQ(vault.conditionalLoadCalls,1);
+    EXPECT_EQ(vault.copySummariesCalls,0);
+    EXPECT_EQ(vault.loadCredentialCalls,0);
 }
 
 TEST(NativeRequestProcessorTest, RejectsInvalidCredentialIdWithoutLoading)
@@ -501,7 +534,7 @@ TEST(NativeRequestProcessorTest, RejectsDifferentOriginWithoutLoading)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
 
     QJsonObject request = makeRequest(
         "get_credential", "https://evil.example");
@@ -519,7 +552,7 @@ TEST(NativeRequestProcessorTest, RejectsUnknownCanonicalCredentialIdWithoutLoadi
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
 
     passwall::models::EntryId unknownId{};
     unknownId.back() = 0xff;
@@ -544,7 +577,7 @@ TEST(NativeRequestProcessorTest, RejectsEntryDeletedBetweenSummaryAndLoad)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     vault.credentialResult = VaultAccessResult::NotFound;
 
     QJsonObject request = makeRequest(
@@ -565,9 +598,9 @@ TEST(NativeRequestProcessorTest, RejectsEntryWhoseUrlChangesDuringLoad)
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential(
         1, "https://evil.example/login");
-    Credential previous = vault.credential;
+    Credential previous = passwall::test::clone(vault.credential);
     previous.url = "https://example.com/login";
-    vault.summaries = {makeSummary(previous)};
+    vault.summaries = passwall::test::summaries(makeSummary(previous));
 
     QJsonObject request = makeRequest(
         "get_credential", "https://example.com");
@@ -586,7 +619,7 @@ TEST(NativeRequestProcessorTest, RejectsGenerationChangeDuringLoad)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     vault.changeGenerationDuringLoad = true;
 
     QJsonObject request = makeRequest(
@@ -606,7 +639,7 @@ TEST(NativeRequestProcessorTest, HidesVaultAccessFailureAndReturnsNoSecret)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     vault.credentialResult = VaultAccessResult::Failed;
 
     QJsonObject request = makeRequest(
@@ -625,7 +658,7 @@ TEST(NativeRequestProcessorTest, HidesVaultAccessFailureAndReturnsNoSecret)
 TEST(NativeRequestProcessorTest, HidesPartialSearchResultsOnAccessFailure)
 {
     FakeNativeVaultAccess vault;
-    vault.summaries = {makeSummary(makeCredential())};
+    vault.summaries = passwall::test::summaries(makeSummary(makeCredential()));
     vault.summariesResult = VaultAccessResult::Failed;
 
     const auto response = handle(
@@ -648,7 +681,7 @@ TEST(NativeRequestProcessorTest, EscapesSpecialCharactersAndUtf8Password)
         std::string("quote\" slash\\ backspace\b formfeed\f newline\n carriage\r tab\t ") +
         std::string(1, static_cast<char>(0x01)) +
         "\xC3\xA9\xF0\x9F\x94\x90";
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
 
     QJsonObject request = makeRequest(
         "get_credential", "https://example.com");
@@ -670,7 +703,7 @@ TEST(NativeRequestProcessorTest, AcceptsValidUtf8CredentialFields)
     vault.credential.title = "Compte Ã©ð";
     vault.credential.username = "utilisateur-Ã©";
     vault.credential.password = "mot-de-passe-ð";
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
 
     const QJsonObject search = parseResponse(handle(
         vault,
@@ -710,7 +743,7 @@ TEST(NativeRequestProcessorTest, RejectsInvalidUtf8PasswordWithoutLeakingIt)
         FakeNativeVaultAccess vault;
         vault.credential = makeCredential();
         vault.credential.password = testCase.value;
-        vault.summaries = {makeSummary(vault.credential)};
+        vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
 
         const auto response = handle(
             vault, getCredentialRequest(vault.credential));
@@ -727,7 +760,7 @@ TEST(NativeRequestProcessorTest, RejectsInvalidUtf8SearchMetadata)
 {
     FakeNativeVaultAccess invalidTitle;
     invalidTitle.credential = makeCredential();
-    invalidTitle.summaries = {makeSummary(invalidTitle.credential)};
+    invalidTitle.summaries = passwall::test::summaries(makeSummary(invalidTitle.credential));
     invalidTitle.summaries[0].title = std::string("\x80", 1);
 
     const QJsonObject titleResponse = parseResponse(handle(
@@ -739,7 +772,7 @@ TEST(NativeRequestProcessorTest, RejectsInvalidUtf8SearchMetadata)
 
     FakeNativeVaultAccess invalidUsername;
     invalidUsername.credential = makeCredential();
-    invalidUsername.summaries = {makeSummary(invalidUsername.credential)};
+    invalidUsername.summaries = passwall::test::summaries(makeSummary(invalidUsername.credential));
     invalidUsername.summaries[0].username = std::string("\xED\xA0\x80", 3);
 
     const QJsonObject usernameResponse = parseResponse(handle(
@@ -784,7 +817,7 @@ TEST(NativeRequestProcessorTest, ReturnsLockedForLoadCredentialLocked)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     vault.credentialResult = VaultAccessResult::Locked;
 
     const auto response = handle(
@@ -801,7 +834,7 @@ TEST(NativeRequestProcessorTest, ReturnsLockedForLoadCredentialSessionChange)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
     vault.credentialResult = VaultAccessResult::SessionChanged;
 
     const auto response = handle(
@@ -818,11 +851,10 @@ TEST(NativeRequestProcessorTest, WipesSecretWhenLeaseChangesAfterResponseBuild)
 {
     FakeNativeVaultAccess vault;
     vault.credential = makeCredential();
-    vault.summaries = {makeSummary(vault.credential)};
-    // Le faux coffre vérifie le lease à l'entrée de copySummaries() et de
-    // loadCredential(), puis le processeur le vérifie cinq fois. La septième
-    // vérification est celle effectuée après la construction de la réponse.
-    vault.invalidateOnLeaseCheck = 7;
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
+    // The test-only two-step adapter also checks the selection predicate.
+    // The eighth check is the processor's post-build publication boundary.
+    vault.invalidateOnLeaseCheck = 8;
 
     const auto response = handle(
         vault, getCredentialRequest(vault.credential));
@@ -837,7 +869,7 @@ TEST(NativeRequestProcessorTest, WipesSecretWhenLeaseChangesAfterResponseBuild)
 TEST(NativeRequestProcessorTest, ConvertsAdapterExceptionsToGenericError)
 {
     FakeNativeVaultAccess summariesException;
-    summariesException.summaries = {makeSummary(makeCredential())};
+    summariesException.summaries = passwall::test::summaries(makeSummary(makeCredential()));
     summariesException.throwDuringCopySummaries = true;
 
     const auto summariesResponse = handle(
@@ -851,7 +883,7 @@ TEST(NativeRequestProcessorTest, ConvertsAdapterExceptionsToGenericError)
 
     FakeNativeVaultAccess credentialException;
     credentialException.credential = makeCredential();
-    credentialException.summaries = {makeSummary(credentialException.credential)};
+    credentialException.summaries = passwall::test::summaries(makeSummary(credentialException.credential));
     credentialException.throwDuringLoadCredential = true;
 
     const auto credentialResponse = handle(
@@ -877,7 +909,7 @@ TEST(NativeRequestProcessorTest, EnforcesPayloadLimitAfterJsonEscaping)
         vault.credential = makeCredential();
         vault.credential.username = username;
         vault.credential.password = std::move(password);
-        vault.summaries = {makeSummary(vault.credential)};
+        vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
         return vault;
     };
 
@@ -888,7 +920,7 @@ TEST(NativeRequestProcessorTest, EnforcesPayloadLimitAfterJsonEscaping)
     const QJsonObject belowJson = parseResponse(belowResponse);
     EXPECT_TRUE(belowJson["ok"].toBool());
     EXPECT_EQ(
-        belowResponse.payloadView().size(),
+        belowResponse.payloadSize(),
         maxPayload - 1);
 
     FakeNativeVaultAccess exact = makeVault(
@@ -898,7 +930,7 @@ TEST(NativeRequestProcessorTest, EnforcesPayloadLimitAfterJsonEscaping)
     const QJsonObject exactJson = parseResponse(exactResponse);
     EXPECT_TRUE(exactJson["ok"].toBool());
     EXPECT_EQ(
-        exactResponse.payloadView().size(),
+        exactResponse.payloadSize(),
         maxPayload);
 
     FakeNativeVaultAccess above = makeVault(
@@ -920,3 +952,128 @@ TEST(NativeRequestProcessorTest, EnforcesPayloadLimitAfterJsonEscaping)
     EXPECT_EQ(escapedJson["error"].toString(),
               QStringLiteral("response_too_large"));
 }
+
+
+TEST(NativeRequestProcessorTest, R034SearchResponseRejectsOverflowWithoutPartialResults)
+{
+    FakeNativeVaultAccess vault;
+    auto credential = makeCredential();
+    credential.title.assign(50, '\x01');
+    credential.username.assign(256, '\x01');
+    vault.credential = std::move(credential);
+    vault.syntheticCount = 500;
+    const auto request = makeRequest(QStringLiteral("search_credentials"), QStringLiteral("https://example.com/login"));
+    const auto within = handle(vault, request);
+    const auto accepted = parseResponse(within);
+    ASSERT_TRUE(accepted["ok"].toBool());
+    EXPECT_EQ(accepted["credentials"].toArray().size(), 500);
+    EXPECT_LE(within.payloadSize(), passwall::native::NativeMessageMaxPayloadBytes);
+    vault.syntheticCount = 1000;
+    const auto overflow = handle(vault, request);
+    const auto rejected = parseResponse(overflow);
+    EXPECT_FALSE(rejected["ok"].toBool());
+    EXPECT_EQ(rejected["error"].toString(), QStringLiteral("response_too_large"));
+    EXPECT_FALSE(rejected.contains("credentials"));
+}
+
+TEST(NativeRequestParserTest, StrictSchemaRejectsAmbiguousOrAdditionalFields)
+{
+    using passwall::test::nativeRequest;
+    for (const std::string_view raw : {
+        R"({"type":"ping","type":"activate"})",
+        R"({"type":"ping","t\u0079pe":"ping"})",
+        R"({"type":"ping","url":"https://example.test"})",
+        R"({"type":"activate","extra":"ignored"})",
+        R"({"type":"search_credentials"})",
+        R"({"type":"get_credential","url":"https://example.test"})",
+        R"({"type":"search_credentials","url":null})",
+        R"({"type":"ping",})",
+        R"({"type":"ping"}{})",
+        R"([{"type":"ping"}])"}) {
+        const auto request = nativeRequest(raw);
+        EXPECT_NE(request.error(), nullptr) << raw;
+        EXPECT_EQ(request.type(), passwall::native::RequestType::Invalid);
+    }
+}
+
+TEST(NativeRequestParserTest, DecodesUnicodeAndEscapesInPlaceAndRejectsInvalidScalars)
+{
+    using passwall::test::nativeRequest;
+    const auto request = nativeRequest(std::string_view(R"( { "u\u0072l":"https:\/\/example.test\/\uD83D\uDE00\u00e9", "type":"search_credentials" } )"));
+    ASSERT_EQ(request.error(), nullptr);
+    auto access = request.readAccess();
+    ASSERT_TRUE(bool(access));
+    EXPECT_EQ(request.url(access.bytes()), "https://example.test/\xf0\x9f\x98\x80\xc3\xa9");
+    EXPECT_TRUE(access.finish());
+    for (const std::string_view raw : {
+        R"({"type":"search_credentials","url":"\ud800"})",
+        R"({"type":"search_credentials","url":"\udc00"})",
+        R"({"type":"search_credentials","url":"\ud800\u0041"})",
+        R"({"type":"search_credentials","url":"\x00"})",
+        "{\"type\":\"search_credentials\",\"url\":\"\xc0\xaf\"}",
+        "{\"type\":\"search_credentials\",\"url\":\"\x01\"}"}) {
+        EXPECT_NE(nativeRequest(raw).error(), nullptr);
+    }
+}
+
+TEST(NativeRequestParserTest, RevocationErasesRequestAndScratch)
+{
+    auto request = passwall::test::nativeRequest(std::string_view(R"({"type":"search_credentials","url":"https://example.test"})"));
+    ASSERT_EQ(request.error(), nullptr);
+    request.responseScratch() = SecureBuffer(16);
+    ASSERT_TRUE(request.responseScratch().seal());
+    request.revoke();
+    EXPECT_FALSE(request.current());
+    EXPECT_FALSE(bool(request.readAccess()));
+    EXPECT_TRUE(request.responseScratch().empty());
+}
+
+TEST(NativeRequestProcessorTest, ExpiredRequestCannotAccessTheVault)
+{
+    FakeNativeVaultAccess vault;
+    NativeRequestProcessor processor(vault);
+    const auto request = passwall::test::nativeRequest(std::string_view(R"({"type":"search_credentials","url":"https://example.test"})"), 0);
+    const auto response = processor.handle(request);
+    EXPECT_FALSE(response.hasPayload());
+    EXPECT_EQ(vault.copySummariesCalls, 0);
+    EXPECT_EQ(vault.loadCredentialCalls, 0);
+}
+
+TEST(NativeRequestProcessorTest, MemoryProtectionFailureIsNotCredentialNotFound)
+{
+    FakeNativeVaultAccess vault;
+    vault.credential = makeCredential();
+    vault.summaries = passwall::test::summaries(makeSummary(vault.credential));
+    vault.credentialResult = VaultAccessResult::MemoryProtectionFailed;
+    const auto response = parseResponse(handle(vault, getCredentialRequest(vault.credential)));
+    EXPECT_EQ(response["error"].toString(), QStringLiteral("memory_protection_failed"));
+    EXPECT_FALSE(response.contains("password"));
+    EXPECT_TRUE(vault.unlocked);
+}
+
+#ifdef __linux__
+namespace { thread_local bool rejectNativeMlock = false; }
+extern "C" int __real_sodium_mlock(void*, std::size_t);
+extern "C" int __wrap_sodium_mlock(void* p, std::size_t n)
+{
+    if (rejectNativeMlock) { rejectNativeMlock = false; return -1; }
+    return __real_sodium_mlock(p, n);
+}
+TEST(NativeRequestProcessorTest, RefusedSearchBufferDoesNotAccessVaultOrPublishPartialData)
+{
+    FakeNativeVaultAccess vault;
+    const auto request = passwall::test::nativeRequest(std::string_view(R"({"type":"search_credentials","url":"https://example.test"})"));
+    NativeRequestProcessor processor(vault);
+    rejectNativeMlock = true;
+    const auto response = processor.handle(request);
+    const bool injected = !rejectNativeMlock;
+    rejectNativeMlock = false;
+    EXPECT_TRUE(injected);
+    const auto json = parseResponse(response);
+    EXPECT_FALSE(json["ok"].toBool());
+    EXPECT_EQ(json["error"].toString(), QStringLiteral("memory_protection_failed"));
+    EXPECT_FALSE(json.contains("credentials"));
+    EXPECT_EQ(vault.copySummariesCalls, 0);
+    EXPECT_TRUE(vault.unlocked);
+}
+#endif

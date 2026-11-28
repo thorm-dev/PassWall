@@ -1,6 +1,7 @@
 #pragma once
 
 #include "services/backup_protocol.hpp"
+#include "services/backup_protocol_v2.hpp"
 #include "services/backup_series_inspector.hpp"
 
 #include <QVector>
@@ -48,6 +49,7 @@ struct BackupSeriesRotationRequest {
     // cryptographic capability and only trusted in-process owners may call.
     BackupResult publication;
     BackupSeriesRotationControl control;
+    std::optional<backup_protocol_v2::ConfirmedPublication> v2Proof;
 };
 
 struct BackupSeriesRotationResult {

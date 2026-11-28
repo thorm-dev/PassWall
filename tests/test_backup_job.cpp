@@ -1,6 +1,7 @@
 #include "services/backup_job.hpp"
 #include "services/vault_lifecycle_service.hpp"
 #include "services/credential_service.hpp"
+#include "services/vault_file_identity.hpp"
 #include "storage/vault_storage.hpp"
 #include "storage/vault_operation_guard.hpp"
 #include "posix_test_io.hpp"
@@ -78,15 +79,23 @@ protected:
         passwall::core::SecureBuffer key(0);
         std::string error;
         const auto path = suite->filePath("template.pwdb").toStdString();
-        ASSERT_TRUE(VaultLifecycleService::createVault(path, "fictitious-backup-master", key, error));
-        passwall::models::Credential credential;
-        credential.title = "Fictitious backup";
-        credential.username = "fictitious-user";
-        credential.password = "fictitious-only-password";
-        credential.notes.assign(192 * 1024, 'n');
-        ASSERT_TRUE(CredentialService::add(path, key, credential, error));
-        sodium_memzero(credential.password.data(), credential.password.size());
-        sodium_memzero(credential.notes.data(), credential.notes.size());
+        passwall::services::VaultFileIdentity identity;
+        ASSERT_TRUE(VaultLifecycleService::createVault(path, "fictitious-backup-master", key, error, &identity));
+        // Preserve the original multi-page fixture for real copy/cancellation
+        // without using any field larger than the accepted V1 limits.
+        for (int index = 0; index < 16; ++index) {
+            passwall::models::Credential credential;
+            credential.title = "Fictitious backup " + std::to_string(index);
+            credential.username = "fictitious-user";
+            credential.password = "fictitious-only-password";
+            credential.url = "https://example.test/";
+            for (int i = 0; i < 1024; ++i) credential.notes += "\xF0\x9F\x94\x91";
+            for (int i = 0; i < 2000; ++i) credential.url += "\xF0\x9F\x94\x91";
+            ASSERT_TRUE(CredentialService::add(path, key, credential, error,
+                passwall::services::BackupTriggerMode::Generational, &identity));
+            sodium_memzero(credential.password.data(), credential.password.size());
+            sodium_memzero(credential.notes.data(), credential.notes.size());
+        }
         key = passwall::core::SecureBuffer(0); // Never sent to driver/worker.
     }
     void SetUp() override
@@ -152,6 +161,53 @@ TEST_F(BackupJobTest, RejectsUncontrolledExecutableAndInvalidPaths)
     EXPECT_FALSE(normal.start(QStringLiteral("relative.pwdb"), destination));
     EXPECT_FALSE(normal.start(source, QString("/tmp/a") + QChar::Null + "b"));
 }
+TEST_F(BackupJobTest, ManualCopyCannotPublishInManagedZoneEvenWhenWorkerCalledDirectly)
+{
+    const auto managed = directory.filePath(QString(32, QLatin1Char('a')) + '/' + QString(64, QLatin1Char('b')));
+    ASSERT_TRUE(QDir().mkpath(managed));
+    destination = managed + "/manual.pwdb";
+    BackupJob job; observe(job);
+    EXPECT_FALSE(job.start(source, destination));
+    EXPECT_FALSE(job.isActive());
+    EXPECT_EQ(reports, 0);
+    QProcess worker;
+    worker.start(QString::fromLatin1(REAL_BACKUP_WORKER), {"--protocol-v1"});
+    ASSERT_TRUE(worker.waitForStarted(2000));
+    worker.write(backup_protocol::request(source, destination));
+    ASSERT_TRUE(worker.waitForFinished(5000));
+    EXPECT_EQ(worker.exitCode(), 0);
+    BackupResult refused;
+    ASSERT_TRUE(backup_protocol::parseResult(worker.readAllStandardOutput(), refused));
+    EXPECT_EQ(refused.outcome, BackupOutcome::FailedBeforePublication);
+    EXPECT_FALSE(QFile::exists(destination));
+    EXPECT_TRUE(QDir(managed).isEmpty());
+}
+
+TEST_F(BackupJobTest, ManagedSourceCannotStartGenerationalSnapshotEvenWhenWorkerCalledDirectly)
+{
+    const auto managed = directory.filePath(QString(32, QLatin1Char('a')) + '/' + QString(64, QLatin1Char('b')));
+    ASSERT_TRUE(QDir().mkpath(managed));
+    const auto backup = managed + "/generation_1.pwdb";
+    ASSERT_TRUE(QFile::copy(source, backup));
+    passwall::storage::VaultOperationGuard snapshot;
+    std::string error;
+    ASSERT_TRUE(snapshot.trySnapshotAccess(backup.toStdString(), error)) << error;
+    BackupJob job; observe(job);
+    EXPECT_FALSE(job.startSnapshotReserved(backup, destination, std::move(snapshot), {}));
+    EXPECT_FALSE(job.isActive());
+    EXPECT_EQ(reports, 0);
+    QProcess worker;
+    worker.start(QString::fromLatin1(REAL_BACKUP_WORKER), {"--snapshot-v1"});
+    ASSERT_TRUE(worker.waitForStarted(2000));
+    worker.write(backup_protocol::request(backup, destination));
+    ASSERT_TRUE(worker.waitForFinished(5000));
+    EXPECT_EQ(worker.exitCode(), 0);
+    BackupResult refused;
+    ASSERT_TRUE(backup_protocol::parseResult(worker.readAllStandardOutput(), refused));
+    EXPECT_EQ(refused.outcome, BackupOutcome::FailedBeforePublication);
+    EXPECT_FALSE(QFile::exists(destination));
+}
+
 TEST_F(BackupJobTest, SnapshotStartRejectsBusinessAndExclusiveCapabilities)
 {
     std::string error;
@@ -341,6 +397,21 @@ TEST_F(BackupJobTest, WorkerRejectsInvalidOrOversizedRequestsWithoutPublishing)
         EXPECT_TRUE(process.readAllStandardOutput().isEmpty());
         EXPECT_FALSE(QFile::exists(destination));
     }
+}
+TEST_F(BackupJobTest, WorkerRejectsRemovedHistoricalRotationMode)
+{
+    QProcess process;
+    process.start(QString::fromLatin1(REAL_BACKUP_WORKER),
+        {"--rotation-v1", "64", "65"});
+    ASSERT_TRUE(process.waitForStarted(2000));
+    process.closeWriteChannel();
+    ASSERT_TRUE(process.waitForFinished(5000));
+    EXPECT_EQ(process.exitStatus(), QProcess::NormalExit);
+    EXPECT_NE(process.exitCode(), 0);
+    EXPECT_TRUE(process.readAllStandardOutput().isEmpty());
+    EXPECT_FALSE(QFile::exists(destination));
+    EXPECT_TRUE(QFile::exists(source));
+    noTemporaries();
 }
 TEST_F(BackupJobTest, WorkerRejectsForgedSnapshotDescriptorsWithoutPublishing)
 {

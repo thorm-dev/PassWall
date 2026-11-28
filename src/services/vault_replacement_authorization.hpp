@@ -12,17 +12,6 @@ namespace passwall::services {
 
 struct ReplacementResult;
 struct ReplacementControl;
-struct ReplacementRecoveryResult;
-enum class ReplacementRecoveryAction;
-
-// Bound to the replacement authority by its owner. This is not a user
-// preference and is never inferred by the worker from serialized registry
-// data. Required is the fail-closed policy for a future Generational owner;
-// HistoricalRegistration preserves the existing per-vault contract.
-enum class ReplacementPrecautionPolicy {
-    Required,
-    HistoricalRegistration
-};
 
 enum class ReplacementFinalizationState {
     NotStarted,
@@ -42,7 +31,7 @@ struct ReplacementFinalizationResult {
 // Public direct operations run on that Qt owner thread. Private issuance I/O is
 // isolated while no authority is published. Delegated execution has its own
 // child-thread context, with live admissions by the real owner's GUI thread.
-// Destruction revokes the reservation, but NEVER silently clears a durable fence.
+// Destruction revokes the live authority; no persistent state is written.
 class VaultReplacementAuthorization final {
 public:
     VaultReplacementAuthorization() noexcept = default;
@@ -54,31 +43,18 @@ public:
 
     [[nodiscard]] bool valid(QString& error) const;
     [[nodiscard]] QString operationId() const;
-    [[nodiscard]] QString localId() const;
     // Capability-scoped abort ONLY before substitution was authorized, after
     // verifying original metadata, physical identity AND the original digest.
-    // Never deletes candidate/recovery files. No id-only "clear fence" API.
+    // Never deletes candidate/recovery files. No id-only abort API.
     [[nodiscard]] bool abandonPreparation(QString& error);
-    // The only recovery-gate exception: read THIS unchanged old principal in
-    // prepared phase. No caller-selected source or generic bypass flag.
-    [[nodiscard]] bool snapshotPrincipal(const std::string& destination, SnapshotResult& result,
-        SnapshotCancellation cancellation = {}) const;
-    // No issuance, substitution, authentication or automatic unlock. Only a
-    // previously confirmed identity (or its resolved receipt) can be resumed.
-    [[nodiscard]] static ReplacementFinalizationResult resumeFinalization(
-        const VaultPreferencesStore&, const QString& localId, const QString& operationId);
     // 6B synchronous engine, no Widgets/event loop. Before engagement the caller
     // can explicitly abandonPreparation() if the original proofs still match.
-    // After arm, the capability is consumed, NEVER its persistent recovery fence.
+    // After arm, the capability is consumed; retained files are not removed.
     // Call on the capability's owner thread, not a newly invented worker thread.
     // RestoreWorker alone can adopt a constrained delegated execution context.
     [[nodiscard]] bool replacePrincipal(const QString& principal, const QString& source,
-        core::SecureBuffer password, const QString& precautionDestination,
+        core::SecureBuffer password,
         ReplacementResult&, ReplacementControl) noexcept;
-    // Explicit recovery only: never issues an authority or repeats an exchange.
-    [[nodiscard]] static ReplacementRecoveryResult recoverReplacement(
-        const VaultPreferencesStore&, const QString& localId, const QString& operationId,
-        ReplacementRecoveryAction);
     void reset() noexcept;
 
 private:
@@ -89,22 +65,27 @@ private:
     friend class ReplacementTestAccess; // Only in the separately compiled test binary.
 #endif
     struct State;
-    // Distinct recovery admission, NOT a replacement authority. Only the real
-    // owner may admit abandonment after its queued cleanup acknowledgement.
-    // check is a secretless, thread-safe revocation flag, never a GUI callback.
-    static ReplacementRecoveryResult recoverLocked(const VaultPreferencesStore&,
-        const QString&, const QString&, ReplacementRecoveryAction, std::function<bool()> check);
-    static ReplacementRecoveryResult recoverImpl(const VaultPreferencesStore&,
-        const QString&, const QString&, ReplacementRecoveryAction, const std::function<bool()>&);
-    static ReplacementFinalizationResult resumeFinalizationImpl(const VaultPreferencesStore&,
-        const QString&, const QString&, const std::function<bool()>&);
     std::shared_ptr<State> state_;
     explicit VaultReplacementAuthorization(std::shared_ptr<State>) noexcept;
-    static std::shared_ptr<State> reserve(const VaultPreferencesStore&, const QString&,
-        ReplacementPrecautionPolicy, std::function<bool()> cleanupStillValid, QString&);
-    static std::shared_ptr<State> reserve(const VaultPreferencesStore&, const QString&,
-        ReplacementPrecautionPolicy, std::function<bool()> cleanupStillValid,
-        storage::VaultOperationGuard, QString&);
+    // Owner-only path. The caller must explicitly confirm that lineage is
+    // unreadable. No journal is created or consulted in production.
+    // Owner-only observation before cleanup. Neither a reservation nor an authority.
+    static bool observePhysicalSelection(const QString&, VaultPhysicalFileIdentity&, QString&);
+    static std::shared_ptr<State> reserveUnreadablePrincipal(const VaultPhysicalFileIdentity&,
+        bool unknownLineageConfirmed, std::function<bool()> cleanupStillValid,
+        storage::VaultOperationGuard, QString&,
+        storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1);
+    static bool observeReadableSelection(const QString&, VaultFileIdentity&, QString&,
+        storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1);
+    // Known-lineage route, independent of any registry.
+    // The caller supplies the identity bound to the explicit replacement consent.
+    static std::shared_ptr<State> reserveReadablePrincipal(const VaultFileIdentity&,
+        bool replacementConfirmed, std::function<bool()> cleanupStillValid,
+        storage::VaultOperationGuard, QString&,
+        storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1);
+    static bool proveTransientPrincipal(const VaultFileIdentity&,
+        const storage::VaultOperationGuard&, QByteArray& observedDigest, QString&,
+        storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1);
     static VaultReplacementAuthorization acknowledge(std::shared_ptr<State>, QString&);
     // Three-part issuance: owner-thread cleanup, secretless I/O, owner-thread
     // revalidation. The state is not otherwise used while its I/O is running.
@@ -115,7 +96,8 @@ private:
     static bool active(const std::shared_ptr<State>&) noexcept;
     static bool targetsSession(const std::shared_ptr<State>&, const QString&);
     // Read-only GUI consent binding. No I/O, issuance or authorization bypass.
-    [[nodiscard]] bool matchesSelection(const VaultRegistration&) const noexcept;
+    [[nodiscard]] static bool matchesSelection(const std::shared_ptr<State>&,
+        const VaultFileIdentity&) noexcept;
     // Internal delegation only; callers cannot import an authority. The worker
     // additionally verifies the executable parent and private inherited socket.
     [[nodiscard]] QJsonObject delegate(QString& error);
@@ -127,15 +109,24 @@ private:
     // private: no external engine friendship grants reserve()/acknowledge().
     // The engine supplies the digest of the fully authenticated private copy.
     [[nodiscard]] bool stageCandidate(const QString& privatePath, QString& error,
-        const QByteArray& authenticatedDigest = {});
+        const QByteArray& authenticatedDigest);
     [[nodiscard]] bool armPublication(QString& error);
     [[nodiscard]] ReplacementFinalizationResult finalizePublication();
-    [[nodiscard]] bool replacementContext(VaultRegistration&, VaultReplacementIntent&, QString&) const;
-    [[nodiscard]] bool precautionRequired(
-        const VaultRegistration&) const noexcept;
+    // Only expose the volatile context needed to start the engine; never hand
+    // the engine a registry intent or a partially consumed preparation.
+    [[nodiscard]] bool preparedPrincipal(VaultFileIdentity&, QString& operation, QString&) const;
     [[nodiscard]] bool verifyBeforeExchange(QString&) const;
-    [[nodiscard]] bool permitsSnapshot(const std::string&, const storage::VaultOperationGuard&,
-        SnapshotCheckpoint, std::string&) const;
+    [[nodiscard]] storage::VaultSchemaVersion schemaVersion() const noexcept;
+    // Physical proofs, independent of registry records and persistence. These
+    // private helpers do not issue or validate an authority by themselves.
+    // Preparatory proof for an unreadable principal. No lineage is inferred.
+    // The candidate must have a separately authenticated identity and digest.
+    // This helper neither issues authority nor performs an exchange.
+    [[nodiscard]] static bool verifyPhysicalReplacementFiles(const VaultPhysicalFileIdentity& previous,
+        const QByteArray& previousDigest, const storage::VaultOperationGuard& reservation,
+        const VaultFileIdentity& candidate, const QByteArray& candidateDigest,
+        const storage::VaultOperationGuard& candidateReservation, bool exchanged, QString&,
+        storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1);
 };
 
 // The 6B API takes SecureBuffer BY VALUE (explicit ownership move), destroys

@@ -1,6 +1,5 @@
 // Deliberately faulty protocol peer. Never linked to production.
 #include "services/backup_protocol.hpp"
-#include "services/backup_rotation_service.hpp"
 #include "services/backup_publication_verifier.hpp"
 #include "posix_test_io.hpp"
 #include <QCoreApplication>
@@ -21,27 +20,8 @@ int main(int argc, char** argv)
     }
     QString source, destination;
     using namespace passwall::services;
-    const bool rotation = application.arguments().contains("--rotation-v1");
-    AutomaticBackupContext context;
     bool wantReceipt = false;
-    if (rotation ? !backup_protocol::parseRotationRequest(bytes, source, context)
-                 : !backup_protocol::parseRequest(bytes, source, destination, nullptr, &wantReceipt)) return 1;
-    if (rotation) {
-        const auto args = application.arguments();
-        passwall::storage::VaultOperationGuard reservation;
-        std::string error;
-        if (args.size() != 4 || !reservation.adoptReservation(source.toStdString(),
-            {args[2].toInt(), args[3].toInt()}, error)) return 1;
-        QFile fault(source + ".fake-rotation-mode");
-        if (fault.open(QIODevice::ReadOnly)) {
-            const auto mode = fault.readAll();
-            if (mode == "missing") return 0;
-            if (mode == "malformed") return passwall::test_io::writeAll(1, "invalid", 7) ? 0 : 1;
-        }
-        const auto result = backup_protocol::rotationResult(BackupRotationService::rotate(
-            context.settingsFile, context.localId, context.attempt, source, reservation));
-        return passwall::test_io::writeAll(1, result.constData(), result.size()) ? 0 : 1;
-    }
+    if (!backup_protocol::parseRequest(bytes, source, destination, nullptr, &wantReceipt)) return 1;
     QString mode = source.mid(1);
     QFile selection(source + ".fake-mode");
     if (selection.open(QIODevice::ReadOnly)) mode = QString::fromUtf8(selection.readAll());
@@ -77,6 +57,7 @@ int main(int argc, char** argv)
         || mode == "gated-snapshot-published-file"
         || mode == "snapshot-published-without-receipt"
         || mode == "snapshot-insufficient-receipt"
+        || mode == "snapshot-no-birth-receipt"
         || mode == "snapshot-wrong-path-receipt") {
         if (!QFile::copy(source, destination)) return 1;
         QFile::setPermissions(destination, QFile::ReadOwner | QFile::WriteOwner);
@@ -99,6 +80,10 @@ int main(int argc, char** argv)
         BackupFileEvidence evidence; QString error;
         if (!BackupPublicationVerifier::inspectEncryptedFile(destination, evidence, error)) return 1;
         if (mode == "snapshot-insufficient-receipt") evidence.mount = 0;
+        if (mode == "snapshot-no-birth-receipt") {
+            evidence.birth.clear();
+            evidence.directoryBirth.clear();
+        }
         value.receipt = evidence;
         value.publishedPath = mode == "snapshot-wrong-path-receipt" ? source : destination;
     }

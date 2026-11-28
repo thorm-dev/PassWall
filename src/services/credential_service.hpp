@@ -10,8 +10,18 @@
 #include <QtGlobal>
 #include <string>
 #include <vector>
+#include <functional>
+
+namespace passwall::storage { class VaultFilePin; }
 
 namespace passwall::services {
+
+struct VaultFileIdentity;
+struct VaultKeyMetadata;
+
+// Only security-significant failures need a different caller action. Ordinary
+// errors still use bool and the existing diagnostic.
+enum class CredentialFailure { None, UnsafeVault, WriteUncertain, MemoryProtectionLost };
 
 enum class CredentialMutation {
     Added,
@@ -43,10 +53,12 @@ public:
 
     [[nodiscard]] static bool add(
         const std::string& databasePath,
-        const core::SecureBuffer& dataKey,
+        core::SecureBuffer& dataKey,
         models::Credential& credential,
         std::string& error,
-        BackupTriggerMode triggerMode = BackupTriggerMode::Historical);
+        BackupTriggerMode triggerMode = BackupTriggerMode::Generational,
+        const VaultFileIdentity* expectedIdentity = nullptr,
+        CredentialFailure* failure = nullptr);
 
     [[nodiscard]] static bool list(
         const std::string& databasePath,
@@ -58,7 +70,21 @@ public:
         const std::string& databasePath,
         const core::SecureBuffer& dataKey,
         std::vector<models::CredentialSummary>& summaries,
-        std::string& error);
+        std::string& error, CredentialFailure* failure = nullptr);
+
+    // Borrowed summaries are valid only during the callback. A false callback
+    // stops the scan with no successful result; callers publish only after success.
+    using SummaryVisitor = std::function<bool(const models::CredentialSummaryView&)>;
+    [[nodiscard]] static bool visitSummaries(
+        const std::string& databasePath, const core::SecureBuffer& dataKey,
+        const SummaryVisitor& visitor, std::string& error,
+        CredentialFailure* failure = nullptr, bool* memoryProtectionFailed = nullptr);
+
+    // Full structural and cryptographic verification for admission, using the
+    // same physical vault and authenticated metadata as the unlock operation.
+    [[nodiscard]] static bool verifyForUnlock(const std::string& databasePath,
+        const core::SecureBuffer& dataKey, const VaultKeyMetadata& authenticatedMetadata,
+        const storage::VaultFilePin& authenticatedPin, std::string& error);
 
     // No output, cache, session or vector of entries/summaries. Authenticate,
     // deserialize and validate each record with the existing read path, then
@@ -77,21 +103,26 @@ public:
         const core::SecureBuffer& dataKey,
         const models::EntryId& entryId,
         models::Credential& credential,
-        std::string& error);
+        std::string& error, CredentialFailure* failure = nullptr,
+        bool* memoryProtectionFailed = nullptr);
 
     [[nodiscard]] static bool update(
         const std::string& databasePath,
-        const core::SecureBuffer& dataKey,
+        core::SecureBuffer& dataKey,
         const models::Credential& credential,
         std::string& error,
-        BackupTriggerMode triggerMode = BackupTriggerMode::Historical);
+        BackupTriggerMode triggerMode = BackupTriggerMode::Generational,
+        const VaultFileIdentity* expectedIdentity = nullptr,
+        CredentialFailure* failure = nullptr);
 
     [[nodiscard]] static bool remove(
         const std::string& databasePath,
-        const core::SecureBuffer& dataKey,
+        core::SecureBuffer& dataKey,
         const models::EntryId& entryId,
         std::string& error,
-        BackupTriggerMode triggerMode = BackupTriggerMode::Historical);
+        BackupTriggerMode triggerMode = BackupTriggerMode::Generational,
+        const VaultFileIdentity* expectedIdentity = nullptr,
+        CredentialFailure* failure = nullptr);
 };
 
 } // namespace passwall::services

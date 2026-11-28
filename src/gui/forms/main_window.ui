@@ -154,7 +154,7 @@
          </widget>
         </item>
         <item>
-         <widget class="QLineEdit" name="createPasswordEdit">
+         <widget class="passwall::gui::detail::PrimarySafeLineEdit" name="createPasswordEdit">
           <property name="echoMode">
            <enum>QLineEdit::EchoMode::Password</enum>
           </property>
@@ -171,7 +171,7 @@
          </widget>
         </item>
         <item>
-         <widget class="QLineEdit" name="confirmPasswordEdit">
+         <widget class="passwall::gui::detail::PrimarySafeLineEdit" name="confirmPasswordEdit">
           <property name="echoMode">
            <enum>QLineEdit::EchoMode::Password</enum>
           </property>
@@ -271,7 +271,7 @@
          </widget>
         </item>
         <item>
-         <widget class="QLineEdit" name="unlockPasswordEdit">
+         <widget class="passwall::gui::detail::PrimarySafeLineEdit" name="unlockPasswordEdit">
           <property name="echoMode">
            <enum>QLineEdit::EchoMode::Password</enum>
           </property>
@@ -373,7 +373,7 @@
          </layout>
         </item>
         <item>
-         <widget class="QLineEdit" name="credentialSearchEdit">
+         <widget class="passwall::gui::detail::PrimarySafeLineEdit" name="credentialSearchEdit">
           <property name="placeholderText">
            <string>Rechercher par titre, URL ou utilisateur...</string>
           </property>
@@ -391,6 +391,13 @@
            <enum>QAbstractItemView::SelectionMode::SingleSelection</enum>
           </property>
          </widget>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="credentialPageLayout">
+          <item><widget class="QPushButton" name="previousCredentialPage"><property name="text"><string>Précédent</string></property><property name="enabled"><bool>false</bool></property></widget></item>
+          <item><widget class="QLabel" name="credentialPageLabel"/></item>
+          <item><widget class="QPushButton" name="nextCredentialPage"><property name="text"><string>Suivant</string></property><property name="enabled"><bool>false</bool></property></widget></item>
+         </layout>
         </item>
         <item>
          <layout class="QHBoxLayout" name="credentialButtonsLayout">
@@ -424,6 +431,13 @@
    </layout>
   </widget>
  </widget>
+ <customwidgets>
+  <customwidget>
+   <class>passwall::gui::detail::PrimarySafeLineEdit</class>
+   <extends>QLineEdit</extends>
+   <header>gui/primary_safe_edit.hpp</header>
+  </customwidget>
+ </customwidgets>
  <resources/>
  <connections/>
 </ui>

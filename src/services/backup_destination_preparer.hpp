@@ -1,6 +1,7 @@
 #pragma once
 
 #include "services/backup_series_identity.hpp"
+#include "services/backup_job.hpp"
 #include "services/global_backup_preferences_store.hpp"
 #include "services/vault_preferences_store.hpp"
 #include "services/vault_snapshot_service.hpp"
@@ -50,6 +51,7 @@ public:
 private:
     friend class BackupDestinationPreparer;
     VaultFileIdentity sourceIdentity_;
+    storage::VaultSchemaVersion version_ = storage::VaultSchemaVersion::V1;
     QString vaultPath_;
     QByteArray vaultId_;
     quint64 bindingGeneration_ = 0;
@@ -84,7 +86,8 @@ public:
 				      const SnapshotDirectoryIdentity* expectedFamily = nullptr,
 				      const SnapshotDirectoryIdentity* expectedSeries = nullptr,
 				      storage::VaultOperationGuard* existingSnapshotAccess = nullptr,
-				      const BackupInstallationIdentity* installationIdentity = nullptr);
+				      const BackupInstallationIdentity* installationIdentity = nullptr,
+                                      storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1);
 
     // Rechecks all bindings while the original snapshot capability is alive.
     // A later publisher must still use no-overwrite publication and pass the
@@ -108,6 +111,10 @@ private:
     [[nodiscard]] static bool startPreparedSnapshot(
         PreparedBackupDestination& prepared, const VaultFileIdentity& expectedVault,
         quint64 expectedBindingGeneration, BackupJob& job, QString& error);
+    [[nodiscard]] static bool startPreparedV2Snapshot(
+        PreparedBackupDestination& prepared, const VaultFileIdentity& expectedVault,
+        quint64 expectedBindingGeneration, BackupJob& job,
+        const backup_protocol_v2::Request&, BackupJob::V2Callbacks, QString& error);
 };
 
 } // namespace passwall::services

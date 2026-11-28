@@ -10,10 +10,14 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QLocalServer>
 #include <QSysInfo>
 #include <QTemporaryDir>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <fcntl.h>
+#include <cerrno>
 #include <unistd.h>
 
 namespace {
@@ -85,6 +89,35 @@ TEST_F(LinuxInstanceLockTest, SecondProcessDoesNotTouchExistingSocketOrLock)
     ASSERT_TRUE(file.open(QIODevice::ReadOnly));
     EXPECT_EQ(file.readAll(), contents);
     finish(first);
+}
+
+TEST_F(LinuxInstanceLockTest, ProtectedInstanceStillExcludesAnotherLaunchAndAllowsCrashRecovery)
+{
+    QProcess first, second;
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert("PW_INSTANCE_PROBE_PROTECT_MEMORY", "1");
+    first.setProcessEnvironment(environment);
+    start(first); ready(first);
+    ASSERT_EQ(first.state(), QProcess::Running);
+    const auto lock = QFile::encodeName(runtime.filePath("passwall-app.lock"));
+    const auto socket = QFile::encodeName(runtime.filePath("passwall-native-bridge.sock"));
+    struct stat lockBefore{}, lockAfter{}, socketBefore{}, socketAfter{};
+    ASSERT_EQ(::lstat(lock.constData(), &lockBefore), 0);
+    ASSERT_EQ(::lstat(socket.constData(), &socketBefore), 0);
+    start(second);
+    ASSERT_TRUE(second.waitForFinished(2000));
+    EXPECT_EQ(second.exitCode(), 3);
+    ASSERT_EQ(::lstat(lock.constData(), &lockAfter), 0);
+    ASSERT_EQ(::lstat(socket.constData(), &socketAfter), 0);
+    EXPECT_EQ(lockBefore.st_ino, lockAfter.st_ino);
+    EXPECT_EQ(socketBefore.st_ino, socketAfter.st_ino);
+    EXPECT_EQ(first.state(), QProcess::Running);
+    first.kill(); // Isolated fixture only.
+    ASSERT_TRUE(first.waitForFinished(2000));
+    auto recovered = LinuxInstanceLock::acquireInDirectoryForTesting(runtime.path(), error);
+    ASSERT_NE(recovered, nullptr) << error.toStdString();
+    EXPECT_TRUE(recovered->prepareNativeBridgeSocket(error));
+    EXPECT_FALSE(QFileInfo::exists(runtime.filePath("passwall-native-bridge.sock")));
 }
 
 TEST_F(LinuxInstanceLockTest, ConcurrentLaunchesAdmitExactlyOneProcess)
@@ -189,6 +222,35 @@ TEST_F(LinuxInstanceLockTest, MultipleRealNativeHostsCanWaitWhileApplicationLock
         EXPECT_TRUE(process->readAllStandardOutput().isEmpty());
     }
     EXPECT_TRUE(instance->isHeld());
+}
+
+TEST_F(LinuxInstanceLockTest, RealNativeHostDisablesCoreDumpsAndInspectionBeforeReadingRequests)
+{
+    if (::geteuid() == 0) GTEST_SKIP() << "Requires an ordinary unprivileged user";
+    QProcess process;
+    process.start(QCoreApplication::applicationDirPath() + QStringLiteral("/passwall_native_host"), {});
+    ASSERT_TRUE(process.waitForStarted(1000));
+    const auto pid = pid_t(process.processId());
+    const auto memory = QByteArray("/proc/") + QByteArray::number(pid) + "/mem";
+    ASSERT_TRUE(waitFor([&] {
+        if (process.state() != QProcess::Running) return false;
+        struct rlimit limits{};
+        if (::prlimit(pid, RLIMIT_CORE, nullptr, &limits) != 0 || limits.rlim_cur || limits.rlim_max) return false;
+        const int fd = ::open(memory.constData(), O_RDONLY | O_CLOEXEC);
+        const int failure = errno;
+        if (fd >= 0) { ::close(fd); return false; }
+        if (failure != EACCES && failure != EPERM) return false;
+        // Unlike the attach check, the executable read check is not blocked
+        // merely by Yama's ptrace_scope. Verify it too.
+        const auto executable = QByteArray("/proc/") + QByteArray::number(pid) + "/exe";
+        struct stat identity{};
+        return ::stat(executable.constData(), &identity) != 0 && (errno == EACCES || errno == EPERM);
+    }, 3000));
+    EXPECT_EQ(process.state(), QProcess::Running);
+    process.closeWriteChannel(); // No request, no vault and no application launch.
+    ASSERT_TRUE(process.waitForFinished(2000));
+    EXPECT_EQ(process.exitStatus(), QProcess::NormalExit); EXPECT_EQ(process.exitCode(), 0);
+    EXPECT_TRUE(process.readAllStandardOutput().isEmpty());
 }
 
 TEST_F(LinuxInstanceLockTest, OnlyAdmittedProcessOwnsTheControlService)

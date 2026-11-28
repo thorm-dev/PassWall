@@ -1,5 +1,4 @@
 #include "gui/main_window.hpp"
-#include "services/vault_preferences_store.hpp"
 #include "services/automatic_backup_coordinator.hpp"
 #ifdef Q_OS_LINUX
 #include "gui/vault_restore_controller.hpp"
@@ -7,6 +6,10 @@
 #endif
 #include <QScopeGuard>
 #include <QThread>
+
+#if defined(Q_OS_LINUX) && defined(PASSWALL_GUI_TESTING)
+namespace passwall::tests { void beforeRestoreTerminationObserverForTest(); }
+#endif
 
 namespace {
 // No secrets or GUI calls in work. Not parented to MainWindow: closing a window
@@ -27,27 +30,47 @@ void prepareOffThread(std::function<void()> work, std::function<void()> complete
 namespace passwall::gui {
 void MainWindow::revokeReplacement() noexcept
 {
-#ifdef Q_OS_LINUX
-    if (recoveryAdmission_) *recoveryAdmission_ = false;
-#endif
     if (replacementGeneration_ != 0) ++replacementGeneration_; // zero stays fail-closed
     services::VaultReplacementAuthorization::revoke(replacement_.lock());
 #ifdef Q_OS_LINUX
     if (restoreJob_) restoreJob_->cancel();
 #endif
 }
-bool MainWindow::recoveryAllowsCurrentSession() const noexcept
+#ifdef PASSWALL_GUI_TESTING
+void MainWindow::requestReadableReplacementForTest(const QString& path,
+    std::function<void(services::VaultReplacementAuthorization, QString)> completion)
 {
-    try {
-        QString error;
-        return services::VaultPreferencesStore().recoveryAccess(vaultPath_, error)
-            == services::VaultRecoveryAccess::Allowed;
-    } catch (...) { return false; }
+    // Like the real controller, reject reentry before observing the principal:
+    // observation takes shared access and could race the first reservation.
+    if (externalLockBlocksAccess()) {
+        completion({}, QStringLiteral("Une opération incompatible est encore active."));
+        return;
+    }
+    services::VaultFileIdentity selected;
+    QString error;
+    if (!observeReadableReplacementPrincipal(path, selected, error)) {
+        completion({}, error); return;
+    }
+    requestReplacementAuthorizationImpl(std::move(completion), {}, selected.path,
+        std::nullopt, false, selected, true);
 }
-void MainWindow::requestReplacementAuthorization(const QString& localId,
+#endif
+bool MainWindow::observeReplacementPrincipal(const QString& path,
+    services::VaultPhysicalFileIdentity& observed, QString& error)
+{
+    return services::VaultReplacementAuthorization::observePhysicalSelection(path, observed, error);
+}
+bool MainWindow::observeReadableReplacementPrincipal(const QString& path,
+    services::VaultFileIdentity& observed, QString& error)
+{
+    return services::VaultReplacementAuthorization::observeReadableSelection(path, observed, error, guiVaultSchemaVersion);
+}
+void MainWindow::requestReplacementAuthorizationImpl(
     std::function<void(services::VaultReplacementAuthorization, QString)> completion,
     std::shared_ptr<services::ManualBackupOperationAdmission> admission,
-    QString admittedVaultPath)
+    QString admittedVaultPath,
+    std::optional<services::VaultPhysicalFileIdentity> unreadable, bool unknownLineageConfirmed,
+    std::optional<services::VaultFileIdentity> readable, bool replacementConfirmed)
 {
     using Authorization = services::VaultReplacementAuthorization;
     if (!isSessionThread()) qFatal("Replacement preparation must run on the vault owner's thread");
@@ -56,15 +79,27 @@ void MainWindow::requestReplacementAuthorization(const QString& localId,
     const auto reject = [&](services::VaultReplacementAuthorization authority, QString error) noexcept {
         try { completion(std::move(authority), std::move(error)); } catch (...) {}
     };
-    auto precautionPolicy =
-        services::ReplacementPrecautionPolicy::HistoricalRegistration;
+    // No fallback to the journal issuer, even if a caller loses its selection.
+    if (!readable && !unreadable) {
+        reject({}, QStringLiteral("Autorisation transitoire et sélection physique requises."));
+        return;
+    }
+    if (readable && (unreadable || unknownLineageConfirmed || !replacementConfirmed
+        || readable->path != admittedVaultPath
+        || readable->vaultId.size() != 16)) {
+        reject({}, QStringLiteral("Sélection de lignée lisible ou confirmation de remplacement absente."));
+        return;
+    }
+    if (unreadable && (!unknownLineageConfirmed
+        || unreadable->path != admittedVaultPath)) {
+        reject({}, QStringLiteral("Sélection physique ou confirmation de lignée inconnue absente."));
+        return;
+    }
 #ifdef Q_OS_LINUX
     if (admittedVaultPath.isEmpty()) admittedVaultPath = vaultPath_;
     const bool generational = automaticBackup_
         && automaticBackup_->triggerMode()
             == services::BackupTriggerMode::Generational;
-    if (generational)
-        precautionPolicy = services::ReplacementPrecautionPolicy::Required;
     if (generational && !admission) {
         QString admissionError;
         auto acquired = automaticBackup_->acquireUserOperation(
@@ -89,13 +124,9 @@ void MainWindow::requestReplacementAuthorization(const QString& localId,
         return;
     }
 #endif
-    if (replacementGeneration_ == 0 || externalLockBlocksAccess() || vaultLockInProgress_ || !ensureLifecycleProtection() || !guarded
+    if (replacementGeneration_ == 0 || externalLockBlocksAccess() || businessOperationInProgress() || vaultLockInProgress_ || !ensureLifecycleProtection() || !guarded
 #ifdef Q_OS_LINUX
         || hasOpenCredentialEditor() || exportInProgress_
-        || (automaticBackup_
-            && automaticBackup_->triggerMode()
-                == services::BackupTriggerMode::Historical
-            && automaticBackup_->isActive())
 #endif
     ) {
         reject({}, QStringLiteral("Une opération incompatible ou un éditeur est encore actif."));
@@ -119,9 +150,11 @@ void MainWindow::requestReplacementAuthorization(const QString& localId,
             return;
         }
         pending->admission = std::move(admission);
-        pending->admittedVaultPath = std::move(admittedVaultPath);
+        pending->admittedVaultPath = admittedVaultPath;
     }
 #endif
+    if (unreadable) pending->admittedVaultPath = unreadable->path;
+    if (readable) pending->admittedVaultPath = readable->path;
     // Set only after the single-use admission was consumed successfully and
     // before any registry/reservation work can start.
     replacementTransition_ = true;
@@ -130,29 +163,25 @@ void MainWindow::requestReplacementAuthorization(const QString& localId,
         try { completion(std::move(authority), std::move(error)); } catch (...) {}
     };
     try {
-        // Construct the configuration pathname on its owner thread. The store
-        // itself contains only a QString and creates fresh QSettings per call.
-        const services::VaultPreferencesStore store;
         auto validation = [guarded, preparationGeneration] { return guarded && guarded->isSessionThread()
             && guarded->replacementGeneration_ == preparationGeneration
             && guarded->hasLifecycleProtection() && guarded->isFullyLocked(); };
-        prepareOffThread([pending, store, localId, validation, precautionPolicy] {
+        prepareOffThread([pending, validation, unreadable, unknownLineageConfirmed, readable, replacementConfirmed] {
             try {
                 storage::VaultOperationGuard reservation;
                 std::string reservationError;
-                if (pending->admission) {
-                    if (!reservation.tryReserve(
-                            pending->admittedVaultPath.toStdString(),
-                            reservationError)) {
-                        pending->error = QString::fromStdString(reservationError);
-                        return;
-                    }
-                    pending->state = Authorization::reserve(store, localId,
-                        precautionPolicy, validation, std::move(reservation),
-                        pending->error);
-                } else {
-                    pending->state = Authorization::reserve(store, localId,
-                        precautionPolicy, validation, pending->error);
+                // The old principal is retained by the atomic exchange. No GUI
+                // path may issue an authority requesting an additional copy.
+                if (!reservation.tryReserve(pending->admittedVaultPath.toStdString(), reservationError)) {
+                    pending->error = QString::fromStdString(reservationError);
+                    return;
+                }
+                if (unreadable) {
+                    pending->state = Authorization::reserveUnreadablePrincipal(*unreadable,
+                        unknownLineageConfirmed, validation, std::move(reservation), pending->error, guiVaultSchemaVersion);
+                } else if (readable) {
+                    pending->state = Authorization::reserveReadablePrincipal(*readable,
+                        replacementConfirmed, validation, std::move(reservation), pending->error, guiVaultSchemaVersion);
                 }
             } catch (...) { pending->error = QStringLiteral("Impossible de réserver le coffre."); }
         }, [guarded, pending, initialGeneration, preparationGeneration, deliver]() mutable {
@@ -176,7 +205,7 @@ void MainWindow::requestReplacementAuthorization(const QString& localId,
                 const auto lockedGeneration = guarded->sessionGeneration_;
                 prepareOffThread([pending, state] {
                     try { Authorization::prepare(state, pending->error); }
-                    catch (...) { pending->error = QStringLiteral("Erreur de préparation persistante ; récupération à vérifier."); }
+                    catch (...) { pending->error = QStringLiteral("Erreur de préparation transitoire ; aucune restauration démarrée."); }
                 }, [guarded, pending, state, lockedGeneration, deliver]() mutable {
                     if (!guarded || guarded->sessionGeneration_ != lockedGeneration)
                         Authorization::revoke(state);
@@ -191,71 +220,6 @@ void MainWindow::requestReplacementAuthorization(const QString& localId,
     }
 }
 #ifdef Q_OS_LINUX
-void MainWindow::requestReplacementRecovery(const QString& localId, const QString& operationId,
-    services::ReplacementRecoveryAction action,
-    std::function<void(services::ReplacementRecoveryResult)> completion)
-{
-    using namespace services;
-    if (!isSessionThread()) qFatal("Recovery must be admitted on the vault owner's thread");
-    if (!completion) return;
-    // Do not revoke a live authority/worker just to get a successful reservation.
-    // A prior uncertain recovery may be retried, but may not open a session.
-    if (replacementGeneration_ == 0 || replacementTransition_ || VaultReplacementAuthorization::active(replacement_.lock())
-        || externalLockClosing_ || externalLockFailed_ || vaultLockInProgress_
-        || externalLockReplyInProgress_ || !externalLockRequests_.empty()
-        || exportCloseRequested_ || exportInProgress_ || restoreSecretsPending_
-        || (restoreJob_ && restoreJob_->isActive()) || hasOpenCredentialEditor()
-        || (automaticBackup_ && automaticBackup_->isActive()) || !ensureLifecycleProtection()) {
-        ReplacementRecoveryResult result;
-        result.diagnostic = tr("Opération encore active ou protection indisponible ; récupération refusée.");
-        completion(std::move(result)); return;
-    }
-    replacementTransition_ = true;
-    auto admitted = std::make_shared<std::atomic<bool>>(true);
-    recoveryAdmission_ = admitted;
-    const auto generation = replacementGeneration_;
-    const QPointer<MainWindow> window(this);
-    const VaultPreferencesStore store;
-    requestLock([window, admitted, generation, store, localId, operationId, action,
-                 completion = std::move(completion)](bool cleaned) mutable {
-        if (!window) return;
-        if (!cleaned || !*admitted || window->replacementGeneration_ != generation
-            || !window->hasLifecycleProtection()) {
-            window->replacementTransition_ = false;
-            completion({}); return;
-        }
-        const auto lockedGeneration = window->sessionGeneration_;
-        auto result = std::make_shared<ReplacementRecoveryResult>();
-        prepareOffThread([store, localId, operationId, action, admitted, result] {
-            try {
-                *result = VaultReplacementAuthorization::recoverLocked(store, localId, operationId,
-                    action, [admitted] { return admitted->load(); });
-            } catch (...) { result->diagnostic = QStringLiteral("Récupération interrompue ; résultat non confirmé."); }
-        }, [window, admitted, generation, lockedGeneration, result, action, localId,
-            completion = std::move(completion)]() mutable {
-            if (!window) return;
-            const bool current = *admitted && window->replacementGeneration_ == generation
-                && window->sessionGeneration_ == lockedGeneration
-                && window->hasLifecycleProtection() && window->isFullyLocked();
-            window->replacementTransition_ = false;
-            if (!current) {
-                // An inspected layout is not an offer of action once its
-                // owner/session admission has been revoked.
-                result->layout = ReplacementLayout::Unrecognized;
-                result->finalization.state = ReplacementFinalizationState::RecoveryRequired;
-                result->diagnostic = tr("Retour de récupération obsolète ; aucune réussite confirmée.");
-            }
-            if (action != ReplacementRecoveryAction::Inspect) {
-                const bool resolved = current && result->finalization.state == ReplacementFinalizationState::Resolved;
-                if (resolved) window->recoveryUnconfirmed_.remove(localId);
-                else window->recoveryUnconfirmed_.insert(localId);
-                if (resolved && window->restoreController_) window->restoreController_->recoveryConfirmed(localId);
-            }
-            window->updateSessionAccessUi(); window->updateExportAction();
-            completion(std::move(*result));
-        });
-    }, LockReason::ReplacementPreparation);
-}
 void MainWindow::restoreVault()
 {
     if (externalLockClosing_ || exportCloseRequested_) return;
@@ -263,12 +227,43 @@ void MainWindow::restoreVault()
     restoreController_->open();
 }
 bool MainWindow::replacementMatchesSelection(const services::VaultReplacementAuthorization& authority,
-    const services::VaultRegistration& selected) const noexcept
+    const services::VaultFileIdentity& selected) const noexcept
 {
-    return authority.state_ && authority.state_ == replacement_.lock() && authority.matchesSelection(selected);
+    return authority.state_ && authority.state_ == replacement_.lock()
+        && services::VaultReplacementAuthorization::matchesSelection(authority.state_, selected);
+}
+void MainWindow::adoptPreparedRestoreJob(std::unique_ptr<services::RestoreJob> job)
+{
+    if (!isSessionThread() || preparedRestoreMode_ || restoreJob_ || !job
+        || job->thread() != thread() || job->parent())
+        qFatal("Prepared restoration worker must be adopted once on the owner thread");
+    preparedRestoreMode_ = true;
+    job->setParent(this);
+    preparedRestoreJob_ = job.release();
+    const QPointer<services::RestoreJob> prepared = preparedRestoreJob_;
+    connect(prepared.data(), &services::RestoreJob::processTerminated, this, [this, prepared] {
+        if (prepared && preparedRestoreJob_ == prepared && restoreController_)
+            restoreController_->onWorkerUnavailable();
+    });
+}
+bool MainWindow::restoreWorkerAvailable(QString& error) const
+{
+#ifdef PASSWALL_GUI_TESTING
+    // Historical fixtures exercise on-demand admission explicitly. Production
+    // never falls back to launching a worker after handling secrets.
+    if (!preparedRestoreMode_)
+        return services::RestoreJob::validateInstallation(services::RestoreJob::siblingWorkerPath(),
+            services::RestoreJob::siblingApplicationPath(), error);
+#endif
+    if (!preparedRestoreJob_ || !preparedRestoreJob_->isPrepared()) {
+        error = tr("Auxiliaire de restauration indisponible ou déjà utilisé ; redémarrer PassWall.");
+        return false;
+    }
+    return services::RestoreJob::validateInstallation(services::RestoreJob::siblingWorkerPath(),
+        services::RestoreJob::siblingApplicationPath(), error);
 }
 services::RestoreJob* MainWindow::startReplacementOperation(services::VaultReplacementAuthorization authority,
-    const QString& source, core::SecureBuffer password, const QString& precaution, QString* startError)
+    const QString& source, core::SecureBuffer password, QString* startError)
 {
     if (!isSessionThread()) qFatal("Restoration must run on the owner's thread");
     if (!authority.state_ || authority.state_ != replacement_.lock() || !authority.delegationCurrent()
@@ -276,26 +271,61 @@ services::RestoreJob* MainWindow::startReplacementOperation(services::VaultRepla
         if (startError) *startError = tr("Autorisation devenue obsolète ou opération incompatible encore active.");
         return nullptr;
     }
-    auto* job = new services::RestoreJob(services::RestoreJob::siblingWorkerPath(), this);
+    services::RestoreJob* job = nullptr;
+    std::unique_ptr<services::RestoreJob> uncommittedJob;
+    std::function<void(services::RestoreCleanup)> cleanup;
+    std::function<void()> termination;
+    try {
+#ifdef PASSWALL_GUI_TESTING
+        if (!preparedRestoreMode_) {
+            uncommittedJob = std::make_unique<services::RestoreJob>(
+                services::RestoreJob::siblingWorkerPath(), this);
+            job = uncommittedJob.get();
+        } else
+#endif
+        {
+            QString error;
+            if (!restoreWorkerAvailable(error)) {
+                if (startError) *startError = error;
+                return nullptr;
+            }
+            job = preparedRestoreJob_.data();
+        }
+        const QPointer<MainWindow> window(this);
+        const QPointer<services::RestoreJob> facade(job);
+        // Both std::function constructions can allocate. Until both succeed,
+        // no observer or pending-cleanup state is published and no worker is used.
+        cleanup = [window](services::RestoreCleanup) {
+            if (!window) return;
+            window->restoreSecretsPending_ = false; window->completeRestoreCleanup();
+        };
+#if defined(PASSWALL_GUI_TESTING)
+        passwall::tests::beforeRestoreTerminationObserverForTest();
+#endif
+        termination = [window, facade] {
+            if (!window) return;
+            if (window->restoreJob_ == facade) window->restoreJob_.clear();
+            if (facade) facade->deleteLater();
+            window->updateSessionAccessUi(); window->updateExportAction();
+        };
+    } catch (...) {
+        // No secret reached the worker, no grant was issued, no cleanup is owed.
+        if (startError) *startError = QStringLiteral("Préparation de la supervision de restauration interrompue.");
+        return nullptr;
+    }
+    // Move the prepared observers without allocation. They are retained by
+    // the independent session, not by the facade. Consume only at engagement.
+    job->cleanupObserver_ = std::move(cleanup);
+    job->terminationObserver_ = std::move(termination);
+    if (preparedRestoreMode_) preparedRestoreJob_.clear();
+    (void)uncommittedJob.release();
     restoreJob_ = job;
     restoreSecretsPending_ = true; // Before any launch/reentrant observer.
-    const QPointer<MainWindow> window(this);
-    const QPointer<services::RestoreJob> facade(job);
-    // Observers are retained by the independent session, not by the facade.
-    job->cleanupObserver_ = [window](services::RestoreCleanup) {
-        if (!window) return;
-        window->restoreSecretsPending_ = false; window->completeRestoreCleanup();
-    };
-    job->terminationObserver_ = [window, facade] {
-        if (!window) return;
-        if (window->restoreJob_ == facade) window->restoreJob_.clear();
-        if (facade) facade->deleteLater();
-        window->updateSessionAccessUi(); window->updateExportAction();
-    };
-    if (!job->start(std::move(authority), source, std::move(password), precaution)) {
-        if (startError) *startError = job->startError();
+    if (!job->start(std::move(authority), source, std::move(password))) {
         restoreSecretsPending_ = false; restoreJob_.clear(); job->deleteLater();
-        completeRestoreCleanup(); return nullptr;
+        completeRestoreCleanup();
+        if (startError) *startError = job->startError();
+        return nullptr;
     }
     return job;
 }

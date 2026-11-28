@@ -3,6 +3,7 @@
 #include "native/native_bridge_server.hpp"
 #ifdef Q_OS_LINUX
 #include "platform/linux_session_monitor.hpp"
+#include "platform/linux_process_memory.hpp"
 #include "platform/linux_instance_lock.hpp"
 #include "platform/session_lock_service.hpp"
 #endif
@@ -12,6 +13,8 @@
 #include <QPointer>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <utility>
 
 int main(int argc, char* argv[])
 {
@@ -23,6 +26,10 @@ int main(int argc, char* argv[])
         }
     }
 #ifdef Q_OS_LINUX
+    if (!passwall::platform::disableCoreDumps()) {
+        std::fputs("PassWall : impossible de désactiver les dumps mémoire ; démarrage refusé.\n", stderr);
+        return 1;
+    }
     // Outlives QApplication, the window, DBus registration and every service.
     QString instanceError;
     auto instance = passwall::platform::LinuxInstanceLock::acquire(instanceError);
@@ -40,6 +47,19 @@ int main(int argc, char* argv[])
     QApplication::setApplicationName("PassWall");
     QApplication::setOrganizationName("PassWall");
 
+#ifdef Q_OS_LINUX
+    // Admit the single worker before protection, GUI, bridge or secrets.
+    // Failure disables restoration only; no late launch in production.
+    auto restore = std::make_unique<passwall::services::RestoreJob>();
+    if (!restore->preinitialize())
+        qWarning().noquote() << "Restauration indisponible :" << restore->startError();
+    if (!passwall::platform::protectProcessMemory()) {
+        restore->cancel();
+        qCritical().noquote() << "Impossible de protéger la mémoire de PassWall ; démarrage refusé.";
+        return 1;
+    }
+#endif
+
     passwall::native::NativeBridgeServer bridge;
 
     QString bridgeError;
@@ -50,6 +70,9 @@ int main(int argc, char* argv[])
     }
 
     passwall::gui::MainWindow window;
+#ifdef Q_OS_LINUX
+    window.adoptPreparedRestoreJob(std::move(restore));
+#endif
 
 #ifdef Q_OS_LINUX
     // Created after the window: its destructor still has a live vault owner.
@@ -86,7 +109,7 @@ int main(int argc, char* argv[])
     });
 
     bridge.setRequestHandler(
-        [&window](const QJsonObject& request) {
+        [&window](const passwall::native::NativeRequest& request) {
             return window.handleNativeRequest(request);
         });
 

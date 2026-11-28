@@ -1,8 +1,11 @@
+#include "models/credential.hpp"
+#include "services/managed_backup_zone.hpp"
 #include "services/vault_snapshot_service.hpp"
-#include "services/vault_preferences_store.hpp"
+#include "services/backup_filesystem_policy.hpp"
 #include "storage/vault_operation_guard.hpp"
 
 #include "storage/sqlite_connection_config.hpp"
+#include "storage/sqlite_file_checks.hpp"
 #include "storage/vault_storage.hpp"
 
 #include <sqlite3.h>
@@ -15,7 +18,7 @@
 #include <string_view>
 #include <thread>
 #include <fcntl.h>
-#include <linux/magic.h>
+#include <cstdio>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
@@ -140,6 +143,8 @@ struct StagingDirectory {
     std::string name;
     Descriptor directory;
     bool owned = false;
+    bool fileKnown = false, publishedLink = false, preserve = false;
+    struct stat directoryIdentity {}, fileIdentity {};
 
     explicit StagingDirectory(int parent) noexcept : parent(parent) {}
     StagingDirectory(const StagingDirectory&) = delete;
@@ -149,15 +154,26 @@ struct StagingDirectory {
     bool cleanup() noexcept
     {
         if (!owned) return true;
-        bool clean = true;
-        if (directory.value >= 0) {
-            for (const char* file : {"snapshot.pwdb", "snapshot.pwdb-journal",
-                                     "snapshot.pwdb-wal", "snapshot.pwdb-shm"})
-                if (::unlinkat(directory.value, file, 0) != 0 && errno != ENOENT) clean = false;
+        if (preserve || directory.value < 0) return false;
+        struct stat namedDirectory {}, namedFile {};
+        if (::fstatat(parent, name.c_str(), &namedDirectory, AT_SYMLINK_NOFOLLOW) != 0
+            || !storage::samePhysicalFile(directoryIdentity, namedDirectory)
+            || !S_ISDIR(namedDirectory.st_mode)) return false;
+        // Never unlink an unproven companion or a substituted temporary file.
+        for (const char* companion : {"snapshot.pwdb-journal", "snapshot.pwdb-wal", "snapshot.pwdb-shm"}) {
+            struct stat status {};
+            if (::fstatat(directory.value, companion, &status, AT_SYMLINK_NOFOLLOW) == 0
+                || errno != ENOENT) return false;
         }
-        if (::unlinkat(parent, name.c_str(), AT_REMOVEDIR) == 0) owned = false;
-        else clean = false;
-        return clean;
+        if (::fstatat(directory.value, "snapshot.pwdb", &namedFile, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!fileKnown || !storage::samePhysicalFile(fileIdentity, namedFile)
+                || !S_ISREG(namedFile.st_mode) || namedFile.st_uid != ::geteuid()
+                || namedFile.st_nlink != (publishedLink ? 2 : 1)
+                || ::unlinkat(directory.value, "snapshot.pwdb", 0) != 0) return false;
+        } else if (errno != ENOENT) return false;
+        if (::unlinkat(parent, name.c_str(), AT_REMOVEDIR) != 0) return false;
+        owned = false;
+        return true;
     }
 
     bool create(std::string& error)
@@ -181,34 +197,41 @@ struct StagingDirectory {
         owned = true; // Arm cleanup before any subsequent allocation/API call.
         directory.value = ::openat(parent, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (directory.value < 0) return posixFailure(error, "Ouverture du dossier temporaire impossible");
-        struct stat status{};
-        if (::fstat(directory.value, &status) != 0 || status.st_uid != ::geteuid()
-            || (status.st_mode & 0777) != 0700)
+        if (::fstat(directory.value, &directoryIdentity) != 0 || directoryIdentity.st_uid != ::geteuid()
+            || (directoryIdentity.st_mode & 0777) != 0700)
             return fail(error, "Les permissions du dossier temporaire ne sont pas privées.");
         return true;
     }
 };
 
-bool openDatabase(const std::string& path, bool source, Database& database, std::string& error)
+bool openDatabase(const std::string& path, bool source, Database& database,
+    const storage::VaultFilePin& pin, storage::VaultCompanions companions, std::string& error,
+    storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1)
 {
+    if (!pin.companions(companions, error)) return false;
     const int flags = (source ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE)
         | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW;
     const int code = sqlite3_open_v2(path.c_str(), &database.value, flags, nullptr);
     if (code != SQLITE_OK)
         return sqlFailure(database.value, code, "Ouverture SQLite impossible", error);
-    return storage::configureSqliteConnection(database.value, error, !source);
+    return storage::checkOpenedVault(database.value, pin, source, !source, companions, error)
+        && storage::configureSqliteConnection(database.value, error, source
+            ? storage::SqliteConnectionProfile::ReadOnly : storage::SqliteConnectionProfile::SnapshotDestination, nullptr, version)
+        && pin.unchanged(error);
 }
 
-bool prepare(sqlite3* database, const char* sql, Statement& query, std::string& error)
+bool prepare(sqlite3* database, const char* sql, Statement& query, std::string& error,
+    const char* operation)
 {
     const int code = sqlite3_prepare_v2(database, sql, -1, &query.value, nullptr);
-    return code == SQLITE_OK || sqlFailure(database, code, "Préparation du contrôle impossible", error);
+    return code == SQLITE_OK || sqlFailure(database, code, operation, error);
 }
 
-bool singleInteger(sqlite3* database, const char* sql, sqlite3_int64 expected, std::string& error)
+bool singleInteger(sqlite3* database, const char* sql, sqlite3_int64 expected, std::string& error,
+    const char* preparationOperation)
 {
     Statement query;
-    if (!prepare(database, sql, query, error)) return false;
+    if (!prepare(database, sql, query, error, preparationOperation)) return false;
     const int code = sqlite3_step(query.value);
     if (code != SQLITE_ROW)
         return sqlFailure(database, code, "Lecture du contrôle impossible", error);
@@ -219,37 +242,6 @@ bool singleInteger(sqlite3* database, const char* sql, sqlite3_int64 expected, s
     return end == SQLITE_DONE || sqlFailure(database, end, "Fin du contrôle impossible", error);
 }
 
-bool textEquals(sqlite3_stmt* statement, int column, std::string_view expected)
-{
-    const auto* text = sqlite3_column_text(statement, column);
-    return sqlite3_column_type(statement, column) == SQLITE_TEXT && text != nullptr
-        && sqlite3_column_bytes(statement, column) == static_cast<int>(expected.size())
-        && std::memcmp(text, expected.data(), expected.size()) == 0;
-}
-
-bool checkColumns(sqlite3* database, const char* pragma,
-                  const std::string_view* names, const std::string_view* types,
-                  std::size_t count, std::string& error)
-{
-    Statement query;
-    if (!prepare(database, pragma, query, error)) return false;
-    for (std::size_t index = 0; index < count; ++index) {
-        const int code = sqlite3_step(query.value);
-        if (code != SQLITE_ROW)
-            return fail(error, "Colonnes du coffre absentes ou illisibles.");
-        if (!textEquals(query.value, 1, names[index]) || !textEquals(query.value, 2, types[index])
-            || sqlite3_column_int(query.value, 0) != static_cast<int>(index)
-            || sqlite3_column_int(query.value, 5) != (index == 0 ? 1 : 0)
-            || sqlite3_column_int(query.value, 3) != (index == 0 ? 0 : 1)
-            || sqlite3_column_type(query.value, 4) != SQLITE_NULL
-            || sqlite3_column_int(query.value, 6) != 0)
-            return fail(error, "Colonnes du coffre incompatibles.");
-    }
-    if (sqlite3_step(query.value) != SQLITE_DONE)
-        return fail(error, "Colonnes supplémentaires ou contrôle incomplet.");
-    return true;
-}
-
 bool blobOfSize(sqlite3_stmt* statement, int column, int size)
 {
     return sqlite3_column_type(statement, column) == SQLITE_BLOB
@@ -257,17 +249,19 @@ bool blobOfSize(sqlite3_stmt* statement, int column, int size)
         && sqlite3_column_blob(statement, column) != nullptr;
 }
 
-bool validateMetadata(sqlite3* database, std::string& error)
+bool validateMetadata(sqlite3* database, std::string& error,
+    storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1)
 {
+    const bool v2 = version == storage::VaultSchemaVersion::V2;
     Statement query;
     if (!prepare(database,
             "SELECT vault_id,format_version,salt,argon2_operations,argon2_memory,"
-            "wrap_nonce,wrapped_dek FROM vault_metadata WHERE id=1;",
-            query, error)) return false;
+            "wrap_nonce,wrapped_dek FROM main.vault_metadata WHERE id=1;",
+            query, error, "Préparation du contrôle des métadonnées impossible")) return false;
     if (sqlite3_step(query.value) != SQLITE_ROW
         || !blobOfSize(query.value, 0, 16)
         || sqlite3_column_type(query.value, 1) != SQLITE_INTEGER
-        || sqlite3_column_int64(query.value, 1) != VaultFormatVersion
+        || sqlite3_column_int64(query.value, 1) != (v2 ? 2 : VaultFormatVersion)
         || !blobOfSize(query.value, 2, 16)
         || sqlite3_column_type(query.value, 3) != SQLITE_INTEGER
         || sqlite3_column_int64(query.value, 3) < 3
@@ -278,66 +272,42 @@ bool validateMetadata(sqlite3* database, std::string& error)
         || !blobOfSize(query.value, 5, 24)
         || !blobOfSize(query.value, 6, 48)
         || sqlite3_step(query.value) != SQLITE_DONE)
-        return fail(error, "Métadonnées ou format du coffre incompatibles avec PassWall V1.");
+        return fail(error, v2 ? "Métadonnées ou format du coffre incompatibles avec PassWall V2."
+            : "Métadonnées ou format du coffre incompatibles avec PassWall V1.");
+    if (v2) {
+        Statement proofs;
+        if (!prepare(database, "SELECT state_id,global_mac,signature FROM main.vault_metadata WHERE id=1;",
+                proofs, error, "Préparation du contrôle des preuves impossible")
+            || sqlite3_step(proofs.value) != SQLITE_ROW
+            || !blobOfSize(proofs.value,0,32) || !blobOfSize(proofs.value,1,32)
+            || !blobOfSize(proofs.value,2,64) || sqlite3_step(proofs.value) != SQLITE_DONE)
+            return fail(error, "Structure des preuves V2 incompatible.");
+    }
     return true;
 }
 
-bool validateLightweightSnapshot(sqlite3* database, std::string& error)
+bool validateSnapshot(sqlite3* database, std::string& error,
+    storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1)
 {
-    if (!singleInteger(database,
-            "SELECT count(*) FROM main.sqlite_schema WHERE "
-            "type='table' AND name=tbl_name AND "
-            "name IN ('vault_metadata','entries');", 2, error))
-        return false;
-    constexpr std::string_view metadataNames[] = {"id", "vault_id", "format_version", "salt",
-        "argon2_operations", "argon2_memory", "wrap_nonce", "wrapped_dek"};
-    constexpr std::string_view metadataTypes[] = {"INTEGER", "BLOB", "INTEGER", "BLOB",
-        "INTEGER", "INTEGER", "BLOB", "BLOB"};
-    constexpr std::string_view entryNames[] = {"entry_id", "entry_version", "nonce", "ciphertext"};
-    constexpr std::string_view entryTypes[] = {"BLOB", "INTEGER", "BLOB", "BLOB"};
-    return checkColumns(database, "PRAGMA main.table_xinfo(vault_metadata);",
-               metadataNames, metadataTypes, 8, error)
-        && checkColumns(database, "PRAGMA main.table_xinfo(entries);",
-               entryNames, entryTypes, 4, error);
-}
-
-bool validateSnapshot(sqlite3* database, std::string& error)
-{
-    // Explicit object allow-list, including the two implicit UNIQUE/PK indexes.
-    // No view, trigger, virtual table, or extra application table is accepted.
-    if (!singleInteger(database,
-            "SELECT count(*) FROM main.sqlite_schema WHERE "
-            "(type='table' AND name=tbl_name AND name IN ('vault_metadata','entries')) OR "
-            "(type='index' AND sql IS NULL AND "
-            "((name='sqlite_autoindex_vault_metadata_1' AND tbl_name='vault_metadata') OR "
-            "(name='sqlite_autoindex_entries_1' AND tbl_name='entries')));", 4, error)
-        || !singleInteger(database, "SELECT count(*) FROM main.sqlite_schema;", 4, error))
-        return false;
-    constexpr std::string_view metadataNames[] = {"id", "vault_id", "format_version", "salt",
-        "argon2_operations", "argon2_memory", "wrap_nonce", "wrapped_dek"};
-    constexpr std::string_view metadataTypes[] = {"INTEGER", "BLOB", "INTEGER", "BLOB",
-        "INTEGER", "INTEGER", "BLOB", "BLOB"};
-    constexpr std::string_view entryNames[] = {"entry_id", "entry_version", "nonce", "ciphertext"};
-    constexpr std::string_view entryTypes[] = {"BLOB", "INTEGER", "BLOB", "BLOB"};
-    if (!checkColumns(database, "PRAGMA main.table_xinfo(vault_metadata);", metadataNames,
-                      metadataTypes, 8, error)
-        || !checkColumns(database, "PRAGMA main.table_xinfo(entries);", entryNames, entryTypes, 4, error)
-        || !singleInteger(database, "SELECT count(*) FROM vault_metadata;", 1, error)
+    const bool v2 = version == storage::VaultSchemaVersion::V2;
+    // The common connection policy has already validated the exact schema.
+    // SQLite 3.46.1 may report a null database name for a columnless
+    // read of an unqualified table. Keep the main-only authorizer strict:
+    // explicitly qualify the tables and reference the non-null metadata id.
+    const std::string entryCheck = std::string(
+        "SELECT count(*) FROM main.entries WHERE typeof(entry_id)!='blob' OR length(entry_id)!=16 "
+        "OR typeof(entry_version)!='integer' OR entry_version!=") + (v2 ? "2 " : "1 ") +
+        "OR typeof(nonce)!='blob' OR length(nonce)!=24 OR typeof(ciphertext)!='blob' "
+        + (v2 ? std::string("OR length(ciphertext) NOT IN (272,528,1040,2064,4112,8208,16400);")
+              : "OR length(ciphertext)<" + std::to_string(models::credential_limits::MinCiphertext)
+                  + " OR length(ciphertext)>" + std::to_string(models::credential_limits::MaxCiphertext) + ";");
+    if (!singleInteger(database, "SELECT count(id) FROM main.vault_metadata;", 1, error,
+            "Préparation du comptage des métadonnées impossible")
         || !singleInteger(database,
-            "SELECT count(*) FROM entries WHERE typeof(entry_id)!='blob' OR length(entry_id)!=16 "
-            "OR typeof(entry_version)!='integer' OR entry_version!=1 "
-            "OR typeof(nonce)!='blob' OR length(nonce)!=24 "
-            "OR typeof(ciphertext)!='blob' OR length(ciphertext)<16 OR length(ciphertext)>5242896;",
-            0, error))
+            entryCheck.c_str(),
+            0, error, "Préparation du contrôle des entrées impossible"))
         return false;
-    Statement query;
-    if (!prepare(database, "PRAGMA main.integrity_check;", query, error)) return false;
-    const int code = sqlite3_step(query.value);
-    if (code != SQLITE_ROW)
-        return sqlFailure(database, code, "Contrôle d'intégrité impossible", error);
-    if (!textEquals(query.value, 0, "ok") || sqlite3_step(query.value) != SQLITE_DONE)
-        return fail(error, "Le contrôle d'intégrité SQLite a échoué.");
-    return true;
+    return storage::checkSqliteIntegrity(database, error);
 }
 
 bool inspectSnapshotContents(sqlite3* database, SnapshotVaultContents& contents,
@@ -345,8 +315,8 @@ bool inspectSnapshotContents(sqlite3* database, SnapshotVaultContents& contents,
 {
     SnapshotVaultContents observed;
     Statement metadata;
-    if (!prepare(database, "SELECT vault_id FROM vault_metadata WHERE id=1;",
-            metadata, error)) return false;
+    if (!prepare(database, "SELECT vault_id FROM main.vault_metadata WHERE id=1;",
+            metadata, error, "Préparation de la lecture du vault_id impossible")) return false;
     const int metadataCode = sqlite3_step(metadata.value);
     if (metadataCode != SQLITE_ROW)
         return sqlFailure(database, metadataCode,
@@ -361,8 +331,8 @@ bool inspectSnapshotContents(sqlite3* database, SnapshotVaultContents& contents,
             "Fin de lecture du vault_id impossible", error);
 
     Statement entries;
-    if (!prepare(database, "SELECT EXISTS(SELECT 1 FROM entries LIMIT 1);",
-            entries, error)) return false;
+    if (!prepare(database, "SELECT EXISTS(SELECT entry_id FROM main.entries LIMIT 1);",
+            entries, error, "Préparation de la détection des entrées impossible")) return false;
     const int entriesCode = sqlite3_step(entries.value);
     if (entriesCode != SQLITE_ROW)
         return sqlFailure(database, entriesCode,
@@ -380,48 +350,58 @@ bool inspectSnapshotContents(sqlite3* database, SnapshotVaultContents& contents,
 
 bool prevalidateVaultSourceImpl(const std::string& path, std::string& error,
     SnapshotSourceIdentity* identity, SnapshotVaultContents* contents,
-    bool exhaustive)
+    bool exhaustive, storage::VaultSchemaVersion version = storage::VaultSchemaVersion::V1)
 {
+    const bool v2 = version == storage::VaultSchemaVersion::V2;
     error.clear();
     if (identity) *identity = {};
     if (contents) *contents = {};
     try {
         if (!validPath(path)) return fail(error, "Chemin de sauvegarde invalide.");
+        storage::VaultOperationGuard access;
+        if (v2 && !access.tryAccess(path,error)) return false;
         const std::filesystem::path source(path);
-        Descriptor parent, file;
+        Descriptor parent;
         if (!openParent(source, parent, error)) return false;
-        file.value = ::openat(parent.value, source.filename().c_str(),
-            O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-        if (file.value < 0) return posixFailure(error, "Sauvegarde absente ou inaccessible");
-        struct stat original {}, named {}, opened {};
-        if (::fstat(file.value, &original) != 0
-            || !S_ISREG(original.st_mode) || original.st_nlink != 1
-            || original.st_uid != ::geteuid() || (original.st_mode & 0022) != 0)
-            return fail(error, "La sauvegarde doit être un fichier régulier protégé appartenant à l'utilisateur.");
-        std::array<char, 16> header {};
-        ssize_t count;
-        do { count = ::pread(file.value, header.data(), header.size(), 0); }
-        while (count < 0 && errno == EINTR);
-        constexpr std::array<char, 16> sqliteHeader{
-            'S','Q','L','i','t','e',' ','f','o','r','m','a','t',' ','3','\0'};
-        if (count != ssize_t(header.size()) || header != sqliteHeader)
-            return fail(error, "La sauvegarde n'est manifestement pas un fichier SQLite.");
+        storage::VaultFilePin file;
+        if (!file.open(path, storage::VaultFileMode::Readable, error)
+            || !file.companions(storage::VaultCompanions::None, error)) return false;
+        const auto& original = file.identity();
+        struct stat named {}, opened {};
+        if (::fstatat(parent.value, source.filename().c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0
+            || !storage::samePhysicalFile(original, named))
+            return fail(error, "La sauvegarde a changé avant sa prévalidation.");
 
         Database database;
         SnapshotVaultContents observedContents;
-        if (!openDatabase(path, true, database, error)
-            || (exhaustive
-                ? !validateSnapshot(database.value, error)
-                : !validateLightweightSnapshot(database.value, error))
-            || !validateMetadata(database.value, error)
+        if (!openDatabase(path, true, database, file, storage::VaultCompanions::None, error, version))
+            return false;
+        if (v2) {
+            const int code = sqlite3_exec(database.value,"BEGIN DEFERRED",nullptr,nullptr,nullptr);
+            if (code != SQLITE_OK) return sqlFailure(database.value,code,"Prévalidation V2 : ouverture de la lecture impossible",error);
+            if (!storage::validateVaultSchema(database.value,error,version)
+                || sqlite3_get_autocommit(database.value) != 0
+                || sqlite3_txn_state(database.value,"main") != SQLITE_TXN_READ)
+                return fail(error,"Vue de prévalidation V2 non confirmée.");
+        }
+        if ((exhaustive && !validateSnapshot(database.value, error, version))
+            || !validateMetadata(database.value, error, version)
             || (contents != nullptr
                 && !inspectSnapshotContents(database.value, observedContents, error)))
             return false;
+        if (v2) {
+            const int code = sqlite3_exec(database.value,"COMMIT",nullptr,nullptr,nullptr);
+            if (code != SQLITE_OK) return sqlFailure(database.value,code,"Prévalidation V2 : fin de lecture impossible",error);
+            if (sqlite3_get_autocommit(database.value) == 0
+                || sqlite3_txn_state(database.value,"main") != SQLITE_TXN_NONE)
+                return fail(error,"Fin de prévalidation V2 non confirmée.");
+        }
         if (database.close() != SQLITE_OK)
             return fail(error, "Fermeture du contrôle SQLite impossible.");
 
-        if (::fstatat(parent.value, source.filename().c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0
-            || ::fstat(file.value, &opened) != 0
+        if ((v2 && !access.matchesAccess(path,error)) || !file.companions(storage::VaultCompanions::None, error)
+            || ::fstatat(parent.value, source.filename().c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0
+            || ::fstat(file.descriptor(), &opened) != 0
             || named.st_dev != original.st_dev || named.st_ino != original.st_ino
             || named.st_size != original.st_size
             || named.st_mtim.tv_sec != original.st_mtim.tv_sec
@@ -455,6 +435,12 @@ bool VaultSnapshotService::prevalidateVaultSource(const std::string& path,
     return prevalidateVaultSourceImpl(path, error, identity, contents, true);
 }
 
+bool VaultSnapshotService::prevalidateV2VaultSource(const std::string& path,
+    std::string& error, SnapshotSourceIdentity* identity)
+{
+    return prevalidateVaultSourceImpl(path,error,identity,nullptr,true,storage::VaultSchemaVersion::V2);
+}
+
 bool VaultSnapshotService::prevalidateVaultSourceLightweight(
     const std::string& path, std::string& error,
     SnapshotSourceIdentity* identity, SnapshotVaultContents* contents)
@@ -463,7 +449,7 @@ bool VaultSnapshotService::prevalidateVaultSourceLightweight(
 }
 
 bool VaultSnapshotService::inspectDestinationDirectory(const std::string& path,
-    SnapshotDirectoryIdentity& identity, std::string& error)
+    SnapshotDirectoryIdentity& identity, std::string& error, SnapshotDestinationUse use)
 {
     identity = {};
     if (!validPath(path)) return fail(error, "Chemin de destination invalide.");
@@ -476,32 +462,28 @@ bool VaultSnapshotService::inspectDestinationDirectory(const std::string& path,
     struct statfs filesystem {};
     if (::fstatfs(parent.value, &filesystem) != 0)
         return posixFailure(error, "Identification du système de fichiers impossible");
-    switch (filesystem.f_type) {
-    case EXT4_SUPER_MAGIC: case TMPFS_MAGIC: case XFS_SUPER_MAGIC:
-    case BTRFS_SUPER_MAGIC: case F2FS_SUPER_MAGIC: case OVERLAYFS_SUPER_MAGIC: break;
-    default: return fail(error, "Destination non prise en charge : publication locale requise pour cette version.");
-    }
+    const auto method = backupPublicationMethod(filesystem.f_type);
+    if (method == BackupPublicationMethod::Unsupported
+        || (use == SnapshotDestinationUse::Replacement && method != BackupPublicationMethod::HardLink))
+        return fail(error, "Destination non prise en charge pour cette opération (système de fichiers).");
     if (::faccessat(parent.value, ".", W_OK | X_OK, AT_EACCESS) != 0)
         return posixFailure(error, "Destination inaccessible en écriture");
     identity = {std::uint64_t(status.st_dev), std::uint64_t(status.st_ino)};
     return true;
 }
 
-namespace {
-// Internal only. The sole non-null producer below is a private method callable
-// by the opaque 6A authority. Public createSnapshot never obtains this exception.
-struct PrincipalReadPermission {
-    bool (*check)(void*, SnapshotCheckpoint, std::string&) = nullptr;
-    void* context = nullptr;
-};
-bool createSnapshotImpl(const std::string& sourcePath,
+bool VaultSnapshotService::createSnapshot(const std::string& sourcePath,
     const std::string& destinationPath, SnapshotResult& result, SnapshotCancellation cancellation,
     SnapshotVerification verification, const storage::VaultOperationGuard* reservation,
-    const SnapshotDirectoryIdentity* expectedDirectory, PrincipalReadPermission permission = {})
+    const SnapshotDirectoryIdentity* expectedDirectory, const SnapshotSourceIdentity* expectedV2Source)
 {
     result.publication = SnapshotPublication::NotPublished;
+    result.publicationIdentityUnconfirmed = false;
     result.diagnostic.clear();
     auto& error = result.diagnostic;
+    const auto version = expectedV2Source ? storage::VaultSchemaVersion::V2 : storage::VaultSchemaVersion::V1;
+    if (expectedV2Source && (!verification.verify || !expectedDirectory || !expectedV2Source->inode))
+        return fail(error, "Vérification et identités V2 obligatoires.");
     const auto cancelled = [&](SnapshotCheckpoint checkpoint) {
         if (!cancellation.requested || !cancellation.requested(cancellation.context, checkpoint))
             return false;
@@ -509,24 +491,33 @@ bool createSnapshotImpl(const std::string& sourcePath,
         return true;
     };
     if (cancelled(SnapshotCheckpoint::BeforeWork)) return false;
-    const auto permitted = [&](SnapshotCheckpoint checkpoint) {
-        return !permission.check || permission.check(permission.context, checkpoint, error);
-    };
-    if (!permitted(SnapshotCheckpoint::BeforeWork)) return false;
     if (!validPath(sourcePath) || !validPath(destinationPath))
         return fail(error, "Des chemins absolus sans composante ambiguë sont requis.");
     storage::VaultOperationGuard ownedReservation;
     if (reservation) {
-        const bool confirmed = permission.check
-            ? reservation->matchesReservation(sourcePath, error)
-            : (reservation->matchesSnapshotAccess(sourcePath, error)
-                || reservation->matchesReservation(sourcePath, error));
+        const bool confirmed = reservation->matchesSnapshotAccess(sourcePath, error)
+            || reservation->matchesReservation(sourcePath, error);
         if (!confirmed)
             return fail(error, "Accès réservé à la source non confirmé.");
     } else if (!ownedReservation.trySnapshotAccess(sourcePath, error)) {
         return false;
     }
-    if (!permission.check && !VaultPreferencesStore::checkRecoveryAccess(sourcePath, error)) return false;
+    const bool managedRead = isManagedBackupZone(QString::fromStdString(sourcePath));
+    storage::VaultFilePin sourcePin;
+    if (!sourcePin.open(sourcePath, storage::VaultFileMode::Readable, error)) return false;
+    if (expectedV2Source && *expectedV2Source != SnapshotSourceIdentity{
+        std::uint64_t(sourcePin.identity().st_dev), std::uint64_t(sourcePin.identity().st_ino)})
+        return fail(error, "Identité de la source V2 inattendue.");
+    const auto sourceCompanions = managedRead || (sourcePin.identity().st_mode & 07777) == 0400
+        ? storage::VaultCompanions::None : storage::VaultCompanions::AllowRollbackJournal;
+    if (!sourcePin.companions(sourceCompanions, error)
+        || (managedRead && !checkManagedBackupRead(sourcePath, error))) return false;
+    const auto& liveReservation = reservation ? *reservation : ownedReservation;
+    const auto sourceReserved = [&] {
+        return liveReservation.matchesSnapshotAccess(sourcePath, error)
+            || liveReservation.matchesReservation(sourcePath, error);
+    };
+    if (!sourceReserved()) return fail(error, "Accès réservé à la source devenu obsolète.");
     const std::filesystem::path source(sourcePath), destination(destinationPath);
     Descriptor sourceParent, parent;
     if (!openParent(source, sourceParent, error) || !openParent(destination, parent, error)) return false;
@@ -540,27 +531,23 @@ bool createSnapshotImpl(const std::string& sourcePath,
     struct statfs filesystem{};
     if (::fstatfs(parent.value, &filesystem) != 0)
         return posixFailure(error, "Identification du système de fichiers impossible");
-    switch (filesystem.f_type) {
-    case EXT4_SUPER_MAGIC: case TMPFS_MAGIC: case XFS_SUPER_MAGIC:
-    case BTRFS_SUPER_MAGIC: case F2FS_SUPER_MAGIC: case OVERLAYFS_SUPER_MAGIC:
-        break;
-    default:
-        return fail(error, "Destination non prise en charge : publication locale requise pour cette version.");
-    }
+    const auto method = backupPublicationMethod(filesystem.f_type);
+    if (method == BackupPublicationMethod::Unsupported)
+        return fail(error, "Destination non prise en charge pour cette opération (système de fichiers).");
     struct stat existing{};
     if (::fstatat(parent.value, destination.filename().c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0)
         return fail(error, "La destination existe déjà ; aucun écrasement autorisé.");
     if (errno != ENOENT) return posixFailure(error, "Vérification de la destination impossible");
+    if (!storage::checkVaultCompanionsAt(parent.value, destination.filename().string(),
+            storage::VaultCompanions::None, error)) return false;
     // Reject unsupported directory synchronization BEFORE building a snapshot.
     if (::fsync(parent.value) != 0) return posixFailure(error, "Synchronisation du dossier indisponible");
 
-    Descriptor sourceFile;
-    sourceFile.value = ::openat(sourceParent.value, source.filename().c_str(),
-        O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
-    struct stat sourceStatus{};
-    if (sourceFile.value < 0) return posixFailure(error, "Source absente ou lien symbolique refusé");
-    if (::fstat(sourceFile.value, &sourceStatus) != 0 || !S_ISREG(sourceStatus.st_mode))
-        return fail(error, "La source doit être un fichier régulier.");
+    const auto& sourceStatus = sourcePin.identity();
+    struct stat current {};
+    if (::fstatat(sourceParent.value, source.filename().c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0
+        || !storage::samePhysicalFile(current, sourceStatus))
+        return fail(error, "La source a changé avant son ouverture.");
 
     StagingDirectory staging(parent.value);
     if (!staging.create(error)) return false;
@@ -569,17 +556,19 @@ bool createSnapshotImpl(const std::string& sourcePath,
     temporaryFile.value = ::openat(staging.directory.value, "snapshot.pwdb",
         O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (temporaryFile.value < 0) return posixFailure(error, "Création du fichier temporaire impossible");
-    struct stat temporaryStatus{};
-    if (::fstat(temporaryFile.value, &temporaryStatus) != 0 || !S_ISREG(temporaryStatus.st_mode)
-        || temporaryStatus.st_uid != ::geteuid() || (temporaryStatus.st_mode & 0777) != 0600)
+    staging.fileKnown = ::fstat(temporaryFile.value, &staging.fileIdentity) == 0;
+    if (!staging.fileKnown || !storage::privateVaultFile(staging.fileIdentity, storage::VaultFileMode::Writable))
         return fail(error, "Le fichier temporaire ne possède pas les permissions privées requises.");
+    storage::VaultFilePin temporaryPin;
+    if (!temporaryPin.open(temporaryPath, storage::VaultFileMode::Writable, error)
+        || !storage::samePhysicalFile(staging.fileIdentity, temporaryPin.identity()))
+        return fail(error, "Fichier temporaire substitué avant ouverture SQLite.");
 
     Database from, to;
-    if (!openDatabase(sourcePath, true, from, error) || !openDatabase(temporaryPath, false, to, error)) return false;
-    struct stat current{};
-    if (::fstatat(sourceParent.value, source.filename().c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0
-        || current.st_dev != sourceStatus.st_dev || current.st_ino != sourceStatus.st_ino)
-        return fail(error, "La source a changé pendant son ouverture.");
+    if (!openDatabase(sourcePath, true, from, sourcePin, sourceCompanions, error, version)
+        || !openDatabase(temporaryPath, false, to, temporaryPin, storage::VaultCompanions::None, error, version)) return false;
+    if (!sourceReserved() || !sourcePin.unchanged(error) || !temporaryPin.unchanged(error))
+        return fail(error, "Identité de la source ou de la destination devenue obsolète.");
 
     Backup backup;
     backup.value = sqlite3_backup_init(to.value, "main", from.value, "main");
@@ -589,7 +578,6 @@ bool createSnapshotImpl(const std::string& sourcePath,
     int code;
     while (true) {
         if (cancelled(SnapshotCheckpoint::CopyStep)) return false;
-        if (!permitted(SnapshotCheckpoint::CopyStep)) return false;
         code = sqlite3_backup_step(backup.value, 16);
         if (code == SQLITE_DONE) break;
         if (code == SQLITE_OK) {
@@ -616,66 +604,76 @@ bool createSnapshotImpl(const std::string& sourcePath,
     if (code != SQLITE_OK) return sqlFailure(to.value, code, "Finalisation de l'instantané impossible", error);
     // No destination API calls were made while the backup handle was active.
     if (cancelled(SnapshotCheckpoint::BeforeValidation)) return false;
-    if (!permitted(SnapshotCheckpoint::BeforeValidation)) return false;
-    if (!storage::configureSqliteConnection(to.value, error) || !validateSnapshot(to.value, error)) return false;
+    if (!sourcePin.companions(sourceCompanions, error)
+        || !temporaryPin.companions(storage::VaultCompanions::None, error)) return false;
+    if (!storage::configureSqliteConnection(to.value, error, storage::SqliteConnectionProfile::ReadOnly, nullptr, version)
+        || (!expectedV2Source && !validateSnapshot(to.value, error))) return false;
     code = to.close();
     if (code != SQLITE_OK) return sqlFailure(to.value, code, "Fermeture de la copie impossible", error);
     code = from.close();
     if (code != SQLITE_OK) return sqlFailure(from.value, code, "Fermeture de la source impossible", error);
 
-    VaultKeyMetadata metadata;
-    if (!storage::VaultStorage::readMetadata(temporaryPath, metadata, error)) return false;
-    if (metadata.formatVersion != VaultFormatVersion || metadata.operationsLimit < 3
-        || metadata.operationsLimit > 4 || metadata.memoryLimit < VaultArgon2Memory
-        || metadata.memoryLimit > 2 * VaultArgon2Memory)
-        return fail(error, "Métadonnées ou format du coffre incompatibles avec PassWall V1.");
+    if (!expectedV2Source) {
+        VaultKeyMetadata metadata;
+        if (!storage::VaultStorage::readMetadata(temporaryPath, metadata, error)) return false;
+        if (metadata.formatVersion != VaultFormatVersion || metadata.operationsLimit < 3
+            || metadata.operationsLimit > 4 || metadata.memoryLimit < VaultArgon2Memory
+            || metadata.memoryLimit > 2 * VaultArgon2Memory)
+            return fail(error, "Métadonnées ou format du coffre incompatibles avec PassWall V1.");
+    }
     if (verification.verify && !verification.verify(verification.context, temporaryPath, error))
         return false;
+    if (!temporaryPin.companions(storage::VaultCompanions::None, error)) return false;
     if (::fsync(temporaryFile.value) != 0) return posixFailure(error, "Synchronisation de la copie impossible");
     if (temporaryFile.close() != 0) return posixFailure(error, "Fermeture du fichier temporaire impossible");
-    if (::fstatat(sourceParent.value, source.filename().c_str(), &current, AT_SYMLINK_NOFOLLOW) != 0
-        || current.st_dev != sourceStatus.st_dev || current.st_ino != sourceStatus.st_ino)
-        return fail(error, "La source a été remplacée pendant la copie.");
-
     if (cancelled(SnapshotCheckpoint::BeforePublication)) return false;
-    if (!permitted(SnapshotCheckpoint::BeforePublication)) return false;
-    if (expectedDirectory) {
-        Descriptor namedParent;
-        struct stat named {};
-        if (!openParent(destination, namedParent, error) || ::fstat(namedParent.value, &named) != 0
-            || std::uint64_t(named.st_dev) != expectedDirectory->device
-            || std::uint64_t(named.st_ino) != expectedDirectory->inode)
-            return fail(error, "La destination a disparu ou changé avant publication.");
-    }
-    if (::linkat(staging.directory.value, "snapshot.pwdb", parent.value,
-                 destination.filename().c_str(), 0) != 0)
-        return posixFailure(error, "Publication sans écrasement impossible");
+    if (!sourceReserved() || !sourcePin.companions(sourceCompanions, error)
+        || !temporaryPin.companions(storage::VaultCompanions::None, error))
+        return fail(error, "Identité physique ou compagnons modifiés avant publication.");
+    // Always check the named destination directory, not only requests that
+    // carried an external expectedDirectory (manual export also needs this).
+    Descriptor namedParent;
+    struct stat named {};
+    if (!openParent(destination, namedParent, error) || ::fstat(namedParent.value, &named) != 0
+        || !storage::samePhysicalFile(parentStatus, named))
+        return fail(error, "La destination a disparu ou changé avant publication.");
+    if (!storage::checkVaultCompanionsAt(parent.value, destination.filename().string(),
+            storage::VaultCompanions::None, error)) return false;
+    const int published = method == BackupPublicationMethod::RenameNoReplace
+        ? ::renameat2(staging.directory.value, "snapshot.pwdb", parent.value,
+            destination.filename().c_str(), RENAME_NOREPLACE)
+        : ::linkat(staging.directory.value, "snapshot.pwdb", parent.value,
+            destination.filename().c_str(), 0);
+    if (published != 0)
+        return posixFailure(error, "Publication sans écrasement impossible sur ce support");
     // No allocation, callback or throwing operation before recording this fact.
     result.publication = SnapshotPublication::PublishedDurabilityUnconfirmed;
+    staging.publishedLink = method == BackupPublicationMethod::HardLink;
+    struct stat publishedFile {};
+    if (::fstatat(parent.value, destination.filename().c_str(), &publishedFile, AT_SYMLINK_NOFOLLOW) != 0
+        || !storage::samePhysicalFile(staging.fileIdentity, publishedFile)
+        || !S_ISREG(publishedFile.st_mode) || publishedFile.st_uid != ::geteuid()
+        || (publishedFile.st_mode & 07777) != 0600
+        || publishedFile.st_nlink != (staging.publishedLink ? 2 : 1)) {
+        staging.preserve = true;
+        result.publicationIdentityUnconfirmed = true;
+        return fail(error, "Copie publiée ; identité de publication non confirmée.");
+    }
     const bool cleaned = staging.cleanup();
+    if (!cleaned) (void)staging.cleanup(); // retry only our owned staging, as on destruction
     if (::fsync(parent.value) != 0)
         return posixFailure(error, "Copie publiée ; durabilité du répertoire non confirmée");
+    storage::VaultFilePin finalPin;
+    if (!finalPin.open(destinationPath, storage::VaultFileMode::Writable, error)
+        || !storage::samePhysicalFile(staging.fileIdentity, finalPin.identity())
+        || !finalPin.companions(storage::VaultCompanions::None, error)) {
+        staging.preserve = true;
+        result.publicationIdentityUnconfirmed = true;
+        return fail(error, "Copie publiée ; identité finale non confirmée.");
+    }
     result.publication = SnapshotPublication::Published;
     if (!cleaned) error = "Copie publiée ; un temporaire privé n'a pas pu être supprimé.";
     return true;
-}
-} // namespace
-
-bool VaultSnapshotService::createSnapshot(const std::string& source,
-    const std::string& destination, SnapshotResult& result, SnapshotCancellation cancellation,
-    SnapshotVerification verification, const storage::VaultOperationGuard* reservation,
-    const SnapshotDirectoryIdentity* expectedDirectory)
-{
-    return createSnapshotImpl(source, destination, result, cancellation, verification,
-        reservation, expectedDirectory);
-}
-
-bool VaultSnapshotService::createReplacementSnapshot(const std::string& source,
-    const std::string& destination, SnapshotResult& result, SnapshotCancellation cancellation,
-    const storage::VaultOperationGuard& reservation, ReplacementReadCheck permission)
-{
-    return createSnapshotImpl(source, destination, result, cancellation, {}, &reservation,
-        nullptr, {permission.check, permission.context});
 }
 
 } // namespace passwall::services

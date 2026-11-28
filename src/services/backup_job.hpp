@@ -1,6 +1,6 @@
 #pragma once
 
-#include "services/backup_protocol.hpp"
+#include "services/backup_protocol_v2.hpp"
 #include <QObject>
 #include <QPointer>
 #include "storage/vault_operation_guard.hpp"
@@ -29,31 +29,44 @@ public:
     // Finalization runs on the owner thread, BEFORE releasing the reservation,
     // including after a facade was destroyed. It must not capture that facade.
     using Finalizer = std::function<void(BackupResult&, const storage::VaultOperationGuard&)>;
-    // New keyless snapshot path: shared with business SQL, serialized with
+    // Keyless snapshot path: shared with business SQL, serialized with
     // other snapshots and incompatible with replacement reservations.
     bool startSnapshotReserved(const QString& source, const QString& destination,
         storage::VaultOperationGuard access, Finalizer finalize,
         std::optional<SnapshotDirectoryIdentity> directory = {});
-    // Historical automatic-backup path. It intentionally remains exclusive
-    // until its persistent dirty/catalogue finalization is replaced.
+    // Manual export with an already acquired exclusive reservation.
     bool startReserved(const QString& source, const QString& destination,
         storage::VaultOperationGuard reservation, Finalizer finalize,
-        std::optional<SnapshotDirectoryIdentity> directory = {},
-        std::optional<AutomaticBackupContext> automatic = {});
+        std::optional<SnapshotDirectoryIdentity> directory = {});
+    // Explicit V2 path, never falls back to V1. Caller has already admitted
+    // the anchor under its source policy, and transfers the matching guard.
+    // Callbacks run on the owner thread; they must remain safe after facade
+    // destruction (use weak/guarded owners). No secrets may be captured.
+    struct V2Callbacks {
+        std::function<std::optional<std::uint64_t>(const backup_protocol_v2::Candidate&)> authorize;
+        // Invoked exactly once after actual termination (or confirmed no launch),
+        // while the guard is still held. Null reference never grants coverage.
+        std::function<std::optional<std::uint64_t>(
+            const std::optional<storage::V2StateReference>&)> settle;
+    };
+    // On synchronous refusal ownership of settling an unstarted authority
+    // remains with the caller; no callback is invoked.
+    bool startV2Reserved(const backup_protocol_v2::Request&,
+        storage::VaultOperationGuard, V2Callbacks);
+    [[nodiscard]] std::optional<std::uint64_t> confirmedV2Generation() const noexcept {
+        return confirmedV2Generation_;
+    }
+    [[nodiscard]] const std::optional<backup_protocol_v2::ConfirmedPublication>&
+    confirmedV2Publication() const noexcept { return confirmedV2Publication_; }
     void cancel();
     [[nodiscard]] bool isActive() const noexcept { return active_; }
     [[nodiscard]] QString startError() const { return startError_; }
     static QString siblingWorkerPath();
 signals:
-    // Copy AND catalogue confirmed. The reservation is still held; an optional
-    // rotation follows. This is not processTerminated / permission to write.
-    void copyConfirmed(passwall::services::BackupResult result);
-    void rotationStarted();
-    void rotationFinished(passwall::services::RotationResult result);
     // After launch, definitive states require a valid terminal record AND normal
     // child exit. Failed launch/pre-launch cancellation need no child record.
     // Unknown may be reported while a killed child is still stuck in the kernel.
-    void finished(passwall::services::BackupResult result); // Copy result, never changed by rotation errors.
+    void finished(passwall::services::BackupResult result);
     // Separate from finished(Unknown). No child can still access the source.
     void processTerminated();
 private:
@@ -62,10 +75,12 @@ private:
     bool started_ = false;
     bool active_ = false;
     QString startError_;
+    std::optional<std::uint64_t> confirmedV2Generation_;
+    std::optional<backup_protocol_v2::ConfirmedPublication> confirmedV2Publication_;
     bool startWithAccess(const QString& source, const QString& destination,
         storage::VaultOperationGuard access, Finalizer finalize,
         std::optional<SnapshotDirectoryIdentity> directory,
-        std::optional<AutomaticBackupContext> automatic, bool snapshotAccess);
+        bool snapshotAccess);
     friend class BackupProcessSession;
 };
 } // namespace passwall::services

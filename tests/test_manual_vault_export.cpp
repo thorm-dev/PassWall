@@ -1,10 +1,14 @@
 #include "gui/main_window.hpp"
 #include "gui/credential_editor_context.hpp"
+#include "gui/global_backup_preferences_controller.hpp"
 #include "services/backup_job.hpp"
 #include "services/automatic_backup_coordinator.hpp"
+#include "services/global_backup_preferences_store.hpp"
 #include "services/vault_lifecycle_service.hpp"
 #include "services/credential_service.hpp"
 #include "storage/vault_operation_guard.hpp"
+#include "storage/vault_storage.hpp"
+#include "services/vault_file_identity.hpp"
 
 #include <gtest/gtest.h>
 #include <sodium.h>
@@ -31,6 +35,7 @@
 #include <QTextEdit>
 #include <QThread>
 #include <QTimer>
+#include <QVector>
 #include <functional>
 #include <memory>
 
@@ -95,25 +100,34 @@ extern "C" QString wrappedWorkerPath()
     return activeExportProbe && !activeExportProbe->executable.isEmpty()
         ? activeExportProbe->executable : realWorkerPath();
 }
-extern "C" bool realBackupStart(BackupJob*, const QString&, const QString&)
-    asm("__real__ZN8passwall8services9BackupJob5startERK7QStringS4_");
-extern "C" bool wrappedBackupStart(BackupJob*, const QString&, const QString&)
-    asm("__wrap__ZN8passwall8services9BackupJob5startERK7QStringS4_");
-extern "C" bool wrappedBackupStart(BackupJob* job, const QString& source, const QString& destination)
+// Probe the actual production export boundary, after exclusive admission.
+using passwall::storage::VaultOperationGuard;
+using passwall::services::SnapshotDirectoryIdentity;
+extern "C" bool realReservedBackupStart(BackupJob*, const QString&, const QString&,
+    VaultOperationGuard, BackupJob::Finalizer, std::optional<SnapshotDirectoryIdentity>)
+    asm("__real__ZN8passwall8services9BackupJob13startReservedERK7QStringS4_NS_7storage19VaultOperationGuardESt8functionIFvRNS0_12BackupResultERKS6_EESt8optionalINS0_25SnapshotDirectoryIdentityEE");
+extern "C" bool wrappedReservedBackupStart(BackupJob*, const QString&, const QString&,
+    VaultOperationGuard, BackupJob::Finalizer, std::optional<SnapshotDirectoryIdentity>)
+    asm("__wrap__ZN8passwall8services9BackupJob13startReservedERK7QStringS4_NS_7storage19VaultOperationGuardESt8functionIFvRNS0_12BackupResultERKS6_EESt8optionalINS0_25SnapshotDirectoryIdentityEE");
+extern "C" bool wrappedReservedBackupStart(BackupJob* job, const QString& source,
+    const QString& destination, VaultOperationGuard reservation, BackupJob::Finalizer finalize,
+    std::optional<SnapshotDirectoryIdentity> directory)
 {
     if (activeExportProbe) {
         auto& probe = *activeExportProbe;
         ++probe.starts; probe.source = source; probe.destination = destination;
+        std::string error;
+        EXPECT_TRUE(reservation.matchesReservation(source.toStdString(), error)) << error;
         if (probe.beforeStart) probe.beforeStart();
         if (!probe.fakeMode.isEmpty()) {
-            // Keep the REAL reserved source; only the fake peer's behavior is
-            // selected through a sidecar in this isolated test directory.
+            // Keep the real reserved source; select only the fake peer's behavior.
             QFile mode(source + ".fake-mode");
             if (!mode.open(QIODevice::WriteOnly) || mode.write(probe.fakeMode.toUtf8()) < 0)
                 return false;
         }
     }
-    return realBackupStart(job, source, destination);
+    return realReservedBackupStart(job, source, destination, std::move(reservation),
+        std::move(finalize), directory);
 }
 
 namespace {
@@ -138,15 +152,17 @@ protected:
         passwall::core::SecureBuffer key(0);
         std::string error;
         const auto path = suite->filePath("template.pwdb").toStdString();
+        passwall::services::VaultFileIdentity identity;
         ASSERT_TRUE(passwall::services::VaultLifecycleService::createVault(
-            path, "fictitious-export-master", key, error));
+            path, "fictitious-export-master", key, error, &identity));
         passwall::models::Credential credential;
         const auto wipe = qScopeGuard([&] { passwall::gui::detail::wipeCredential(credential); });
         credential.title = "Fictitious export entry";
         credential.username = "fictitious-user";
         credential.password = "fictitious-export-password";
         credential.notes = "Fictitious notes";
-        ASSERT_TRUE(passwall::services::CredentialService::add(path, key, credential, error));
+        ASSERT_TRUE(passwall::services::CredentialService::add(path, key, credential, error,
+            passwall::services::BackupTriggerMode::Generational, &identity));
         entryId = credential.id;
     }
     static void TearDownTestSuite() { suite.reset(); }
@@ -158,13 +174,15 @@ protected:
         ASSERT_TRUE(QFile::copy(suite->filePath("template.pwdb"), source));
         QSettings settings("PassWall", "PassWall");
         settings.clear(); settings.setValue("security/autoLockMinutes", 1);
-        window = MainWindow::createForHistoricalTests();
+        window = MainWindow::createForGenerationalTests();
         window->setLifecycleProtectionValidator([] { return true; }, [] {});
         window->setLifecycleProtectionAvailable(true);
         window->show();
         activeExportProbe = &probe;
         bounded([&] { unlock(source); });
         ASSERT_TRUE(window->acquireLease().unlocked);
+        settings.sync(); ASSERT_EQ(settings.status(), QSettings::NoError);
+        ASSERT_FALSE(settings.contains("vaultRegistry/data"));
         ASSERT_TRUE(button("exportVaultButton")->isEnabled());
     }
     void TearDown() override
@@ -187,24 +205,81 @@ protected:
         window->findChild<QLineEdit*>("unlockPasswordEdit")->setText("fictitious-export-master");
         button("unlockVaultButton")->click();
     }
-    passwall::services::AutomaticBackupCoordinator* prepareAutomatic()
+    void prepareGenerationalAutomatic(bool commit)
     {
-        auto* automatic = window->findChild<passwall::services::AutomaticBackupCoordinator*>();
-        EXPECT_NE(automatic, nullptr);
-        if (!automatic) return nullptr;
-        automatic->setPaused(true);
+        using namespace passwall::services;
+        window.reset();
+        QApplication::processEvents();
         const auto folder = directory.filePath("automatic");
-        EXPECT_TRUE(QDir().mkpath(folder));
-        EXPECT_TRUE(QFile::setPermissions(folder, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
-        QVector<passwall::services::VaultRegistration> records; QString error;
-        EXPECT_TRUE(passwall::services::VaultPreferencesStore().list(records, error));
-        for (const auto& record : records) if (record.file.path == source) {
-            EXPECT_TRUE(passwall::services::VaultPreferencesStore().updatePreferences(record.localId,
-                {true, folder, 7}, error));
-        }
-        QApplication::processEvents(); // Deliver activation, while deliberately paused.
-        EXPECT_FALSE(automatic->isActive());
-        return automatic;
+        ASSERT_TRUE(QDir().mkpath(folder));
+        ASSERT_TRUE(QFile::setPermissions(folder,
+            QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        ASSERT_TRUE(GlobalBackupPreferencesStore().save({folder, 7}).valid());
+        window = MainWindow::createForGenerationalTests();
+        window->setLifecycleProtectionValidator([] { return true; }, [] {});
+        window->setLifecycleProtectionAvailable(true);
+        auto* automatic = window->findChild<AutomaticBackupCoordinator*>(
+            QStringLiteral("automaticBackupCoordinator"));
+        auto* preferences = window->findChild<
+            passwall::gui::GlobalBackupPreferencesController*>();
+        ASSERT_NE(automatic, nullptr);
+        ASSERT_NE(preferences, nullptr);
+        ASSERT_EQ(automatic->triggerMode(), BackupTriggerMode::Generational);
+        bool preferencesReady = false;
+        QObject observer;
+        QObject::connect(preferences,
+            &passwall::gui::GlobalBackupPreferencesController::readSettled,
+            &observer, [&](GlobalBackupPreferencesStatus status) {
+                EXPECT_EQ(status, GlobalBackupPreferencesStatus::Valid);
+                preferencesReady = status == GlobalBackupPreferencesStatus::Valid;
+            });
+        window->show();
+        ASSERT_TRUE(until([&] { return preferencesReady; }, 10000));
+        bounded([&] { unlock(source); });
+        ASSERT_TRUE(window->acquireLease().unlocked);
+        ASSERT_FALSE(automatic->isActive());
+        ASSERT_FALSE(automatic->modificationGroupingPending());
+        ASSERT_EQ(automatic->mutationGeneration(), 0U);
+        if (!commit) return;
+
+        // Exercise the real committed-mutation boundary, not a fabricated
+        // legacy request. No event loop is pumped between the synchronous
+        // commit and the immediate lock in each caller.
+        passwall::core::SecureBuffer key(0);
+        std::string error;
+        VaultFileIdentity identity;
+        ASSERT_TRUE(VaultLifecycleService::unlockVault(source.toStdString(),
+            "fictitious-export-master", key, error, &identity)) << error;
+        passwall::models::Credential credential;
+        const auto wipe = qScopeGuard([&] {
+            passwall::gui::detail::wipeCredential(credential);
+        });
+        credential.title = "Fictitious committed entry before lock";
+        credential.username = "fictitious-user";
+        credential.password = "fictitious-only-password";
+        ASSERT_TRUE(CredentialService::add(source.toStdString(), key,
+            credential, error, BackupTriggerMode::Generational, &identity)) << error;
+        ASSERT_TRUE(automatic->modificationGroupingPending());
+        ASSERT_FALSE(automatic->isActive());
+        ASSERT_EQ(automatic->mutationGeneration(), 1U);
+    }
+    void expectConfirmedGeneration(
+        const QVector<passwall::services::MutationBackupResult>& results)
+    {
+        using namespace passwall::services;
+        ASSERT_EQ(results.size(), 1);
+        const auto& result = results.front();
+        EXPECT_EQ(result.outcome, MutationBackupOutcome::Published)
+            << result.diagnostic.toStdString();
+        EXPECT_EQ(result.workerOutcome, BackupOutcome::Published);
+        EXPECT_EQ(result.kind, GenerationalBackupRequestKind::CrudGeneration);
+        EXPECT_EQ(result.generation, 1U);
+        EXPECT_EQ(result.vaultPath, source);
+        EXPECT_TRUE(result.workerTerminated);
+        ASSERT_TRUE(result.publication.has_value());
+        EXPECT_TRUE(QFileInfo::exists(result.publication->destination));
+        EXPECT_FALSE(window->acquireLease().unlocked);
+        EXPECT_FALSE(inactivity()->isActive());
     }
     void bounded(const std::function<void()>& action)
     {
@@ -365,6 +440,154 @@ TEST_F(ManualVaultExportTest, RealCleanupPrecedesLaunchAndSnapshotReopensWithOri
     EXPECT_TRUE(credential.password == "fictitious-export-password");
     EXPECT_TRUE(credential.notes == "Fictitious notes");
 }
+TEST_F(ManualVaultExportTest, ManagedConsultationHasNoMutationSessionOrRegistryEntryAndCreatesIndependentCopy)
+{
+    using namespace passwall::services;
+    prepareGenerationalAutomatic(false);
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    const auto ordinary = source;
+    const auto managed = directory.filePath("old-root/" + QString(32, QLatin1Char('a'))
+        + '/' + QString(64, QLatin1Char('b')));
+    ASSERT_TRUE(QDir().mkpath(managed));
+    source = managed + "/generation_1_20260101T000000Z.pwdb";
+    ASSERT_TRUE(QFile::copy(ordinary, source));
+    QFile original(source);
+    ASSERT_TRUE(original.open(QIODevice::ReadOnly));
+    const auto before = original.readAll(); original.close();
+    QString diagnostic;
+    QSettings settings("PassWall", "PassWall");
+    settings.setFallbacksEnabled(false); settings.sync();
+    ASSERT_EQ(settings.status(), QSettings::NoError);
+    ASSERT_FALSE(settings.contains("vaultRegistry/data"));
+    button("lockVaultButton")->click();
+    bounded([&] { unlock(source); });
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    ASSERT_TRUE(inactivity()->isActive());
+    EXPECT_TRUE(window->findChild<QLabel*>("vaultTitle")->text().contains("lecture seule"));
+    EXPECT_FALSE(button("addCredentialButton")->isEnabled());
+    EXPECT_FALSE(button("deleteCredentialButton")->isEnabled());
+    EXPECT_EQ(button("editCredentialButton")->text(), QString("Consulter"));
+    EXPECT_EQ(button("exportVaultButton")->text(), QString("Créer une copie de travail"));
+    settings.sync(); ASSERT_EQ(settings.status(), QSettings::NoError);
+    EXPECT_FALSE(settings.contains("vaultRegistry/data"));
+    auto* automatic = window->findChild<AutomaticBackupCoordinator*>();
+    ASSERT_NE(automatic, nullptr);
+    EXPECT_FALSE(automatic->modificationGroupingPending());
+    EXPECT_EQ(automatic->mutationGeneration(), 0U);
+    EXPECT_FALSE(automatic->requestGenerationalBackup(source, diagnostic));
+    EXPECT_FALSE(automatic->resumeGenerationalBackup(source, diagnostic));
+
+    auto* list = window->findChild<QListWidget*>("credentialsList");
+    ASSERT_EQ(list->count(), 1);
+    list->setCurrentRow(0);
+    bool consulted = false;
+    QTimer inspector;
+    QObject::connect(&inspector, &QTimer::timeout, &inspector, [&] {
+        auto* dialog = window->findChild<QDialog*>("credentialEditorDialog");
+        if (!dialog || !dialog->isVisible()) return;
+        inspector.stop();
+        consulted = true;
+        for (const char* name : {"credentialTitleEdit", "credentialUrlEdit",
+                "credentialUsernameEdit", "credentialPasswordEdit"}) {
+            auto* field = dialog->findChild<QLineEdit*>(name);
+            EXPECT_TRUE(field && field->isReadOnly());
+        }
+        auto* notes = dialog->findChild<QTextEdit*>("credentialNotesEdit");
+        EXPECT_TRUE(notes && notes->isReadOnly());
+        auto* generate = dialog->findChild<QPushButton*>("credentialGeneratePasswordButton");
+        EXPECT_TRUE(generate && !generate->isEnabled() && generate->isHidden());
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        EXPECT_TRUE(buttons && !buttons->button(QDialogButtonBox::Save));
+        // Even programmatic acceptance cannot write back to the backup.
+        if (auto* title = dialog->findChild<QLineEdit*>("credentialTitleEdit")) title->setText("must not commit");
+        dialog->accept();
+    });
+    inspector.start(1);
+    bounded([&] { button("editCredentialButton")->click(); });
+    inspector.stop();
+    EXPECT_TRUE(consulted);
+    EXPECT_TRUE(window->acquireLease().unlocked);
+    // A programmatic signal must also fail without creating an editor or confirmation.
+    bounded([&] {
+        EXPECT_TRUE(QMetaObject::invokeMethod(button("addCredentialButton"), "clicked", Qt::DirectConnection));
+        EXPECT_TRUE(QMetaObject::invokeMethod(button("deleteCredentialButton"), "clicked", Qt::DirectConnection));
+    });
+    EXPECT_EQ(list->count(), 1);
+    EXPECT_FALSE(automatic->modificationGroupingPending());
+    EXPECT_EQ(automatic->mutationGeneration(), 0U);
+    // The editor's scope guard queues updateExportAction() for the next
+    // event-loop turn, after the modal dialog and its access guard are gone.
+    // Wait for that real UI transition instead of checking the stale state.
+    const auto consultationLease = window->acquireLease();
+    ASSERT_TRUE(consultationLease.unlocked);
+    ASSERT_TRUE(until([&] { return button("exportVaultButton")->isEnabled(); }, 1000));
+    ASSERT_TRUE(window->isLeaseCurrent(consultationLease));
+    ASSERT_TRUE(inactivity()->isActive());
+    exportThroughDialogs(); waitForResult();
+    EXPECT_TRUE(status().contains("réussie"));
+    EXPECT_FALSE(window->acquireLease().unlocked);
+    EXPECT_FALSE(inactivity()->isActive());
+    EXPECT_FALSE(automatic->modificationGroupingPending());
+    EXPECT_FALSE(automatic->isActive());
+    ASSERT_TRUE(original.open(QIODevice::ReadOnly)); EXPECT_EQ(original.readAll(), before); original.close();
+    for (const auto* suffix : {"-journal", "-wal", "-shm"}) EXPECT_FALSE(QFile::exists(source + suffix));
+    std::string error;
+    VaultKeyMetadata originalMetadata, copyMetadata;
+    ASSERT_TRUE(passwall::storage::VaultStorage::readMetadata(source.toStdString(), originalMetadata, error)) << error;
+    ASSERT_TRUE(passwall::storage::VaultStorage::readMetadata(destination.toStdString(), copyMetadata, error)) << error;
+    EXPECT_EQ(copyMetadata.vaultId, originalMetadata.vaultId);
+    passwall::core::SecureBuffer key(0);
+    VaultFileIdentity identity;
+    ASSERT_TRUE(VaultLifecycleService::unlockVault(destination.toStdString(), "fictitious-export-master", key, error, &identity)) << error;
+    passwall::models::Credential credential;
+    const auto wipe = qScopeGuard([&] { passwall::gui::detail::wipeCredential(credential); });
+    ASSERT_TRUE(CredentialService::get(destination.toStdString(), key, entryId, credential, error)) << error;
+    EXPECT_EQ(credential.title, "Fictitious export entry");
+    credential.title = "Independent working copy";
+    EXPECT_TRUE(CredentialService::update(destination.toStdString(), key, credential, error,
+        BackupTriggerMode::Generational, &identity)) << error;
+    ASSERT_TRUE(original.open(QIODevice::ReadOnly)); EXPECT_EQ(original.readAll(), before); original.close();
+}
+
+TEST_F(ManualVaultExportTest, ManagedCopyRefusesPhysicalReplacementDuringConfirmation)
+{
+    prepareGenerationalAutomatic(false);
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    const auto ordinary = source;
+    const auto managed = directory.filePath(QString(32, QLatin1Char('a')) + '/' + QString(64, QLatin1Char('b')));
+    ASSERT_TRUE(QDir().mkpath(managed));
+    source = managed + "/generation_1.pwdb";
+    ASSERT_TRUE(QFile::copy(ordinary, source));
+    button("lockVaultButton")->click();
+    bounded([&] { unlock(source); });
+    ASSERT_TRUE(window->acquireLease().unlocked);
+    const auto previous = source + ".previous";
+    exportThroughDialogs(true, {}, [&](QMessageBox& confirmation) {
+        EXPECT_TRUE(QFile::rename(source, previous));
+        EXPECT_TRUE(QFile::copy(ordinary, source)); // Same vault_id, different inode.
+        confirmation.findChild<QPushButton*>("vaultExportConfirmButton")->click();
+    });
+    waitForResult();
+    EXPECT_FALSE(status().contains("réussie"));
+    EXPECT_FALSE(QFile::exists(destination));
+    EXPECT_TRUE(QFile::exists(source));
+    EXPECT_TRUE(QFile::exists(previous));
+    EXPECT_FALSE(window->acquireLease().unlocked);
+}
+
+TEST_F(ManualVaultExportTest, ManagedDestinationIsRefusedBeforeLockAndWorkerLaunch)
+{
+    const auto folder = directory.filePath(QString(32, QLatin1Char('a')) + '/' + QString(64, QLatin1Char('b')));
+    ASSERT_TRUE(QDir().mkpath(folder));
+    destination = folder + "/working.pwdb";
+    const auto lease = window->acquireLease();
+    exportThroughDialogs();
+    expectNoLaunch();
+    EXPECT_TRUE(window->isLeaseCurrent(lease));
+    EXPECT_TRUE(inactivity()->isActive());
+    EXPECT_TRUE(window->statusBar()->currentMessage().contains("lecture seule"));
+}
+
 TEST_F(ManualVaultExportTest, InconsistentCleanupCannotLaunchAnExport)
 {
     auto* pages = window->findChild<QStackedWidget*>("stackedWidget");
@@ -568,6 +791,8 @@ TEST_F(ManualVaultExportTest, CloseWithUnknownOutcomeKeepsAnExplicitNonmodalNoti
     waitForResult(); EXPECT_TRUE(window->isVisible()); EXPECT_TRUE(status().contains("Résultat incertain"));
     EXPECT_FALSE(window->acquireLease().unlocked);
     EXPECT_EQ(progress()->findChild<QPushButton*>("vaultExportCancelButton")->text(), "Fermer PassWall");
+    EXPECT_FALSE(window->close()); // Repeated close cannot bypass the uncertain outcome notice.
+    EXPECT_TRUE(window->isVisible()); EXPECT_TRUE(status().contains("Résultat incertain"));
     progress()->findChild<QPushButton*>("vaultExportCancelButton")->click();
     ASSERT_TRUE(until([&] { return !window->isVisible(); }));
 }
@@ -616,7 +841,7 @@ TEST_F(ManualVaultExportTest, MigratedMandatoryInactivityPolicyIsPreservedByExpo
 {
     window.reset();
     QSettings("PassWall", "PassWall").setValue("security/autoLockMinutes", 0);
-    window = MainWindow::createForHistoricalTests();
+    window = MainWindow::createForGenerationalTests();
     window->setLifecycleProtectionValidator([] { return true; }, [] {});
     window->setLifecycleProtectionAvailable(true); window->show();
     bounded([&] { unlock(source); });
@@ -640,65 +865,132 @@ TEST_F(ManualVaultExportTest, RelativeSourceIsCapturedAbsolutelyWithoutChangingI
     EXPECT_EQ(probe.source, source);
     EXPECT_TRUE(status().contains("réussie")); EXPECT_TRUE(QFile::exists(destination));
 }
-TEST_F(ManualVaultExportTest, AutomaticBackupStartsAfterManualLockHasClearedTheSession)
+TEST_F(ManualVaultExportTest, GenerationalLockWithoutCommitDoesNotEnqueueAnAutomaticBackup)
 {
-    auto* automatic = prepareAutomatic(); ASSERT_NE(automatic, nullptr);
-    auto count = std::make_shared<int>(0);
-    QObject::connect(automatic, &passwall::services::AutomaticBackupCoordinator::activityChanged, automatic,
-        [this](bool active) {
-            if (active) {
-                EXPECT_FALSE(window->acquireLease().unlocked);
-                EXPECT_FALSE(inactivity()->isActive());
-                EXPECT_TRUE(window->findChild<QLineEdit*>("unlockPasswordEdit")->text().isEmpty());
-            }
-        });
-    QObject::connect(automatic, &passwall::services::AutomaticBackupCoordinator::completed, automatic,
-        [count](const QString&, passwall::services::BackupResult result) {
-            EXPECT_EQ(result.outcome, passwall::services::BackupOutcome::Published); ++*count;
-        });
+    using namespace passwall::services;
+    ASSERT_NO_FATAL_FAILURE(prepareGenerationalAutomatic(false));
+    auto* automatic = window->findChild<AutomaticBackupCoordinator*>();
+    ASSERT_NE(automatic, nullptr);
+    QObject observer;
+    int offers = 0;
+    int results = 0;
+    QObject::connect(automatic, &AutomaticBackupCoordinator::generationalBackupRequested,
+        &observer, [&](GenerationalBackupRequestOffer) { ++offers; });
+    QObject::connect(automatic, &AutomaticBackupCoordinator::mutationBatchSettled,
+        &observer, [&](MutationBackupResult) { ++results; });
     button("lockVaultButton")->click();
-    EXPECT_FALSE(window->acquireLease().unlocked); EXPECT_FALSE(automatic->isActive());
-    ASSERT_TRUE(until([&] { return *count == 1; }));
+    EXPECT_FALSE(window->acquireLease().unlocked);
+    EXPECT_FALSE(inactivity()->isActive());
+    EXPECT_FALSE(until([&] { return offers != 0 || results != 0; }, 300));
+    EXPECT_FALSE(automatic->isActive());
+    EXPECT_TRUE(QDir(directory.filePath("automatic")).isEmpty());
 }
-TEST_F(ManualVaultExportTest, AutomaticBackupFollowsInactivityCleanupWithoutRearmingTheTimer)
+TEST_F(ManualVaultExportTest, GenerationalBackupStartsAfterManualLockHasClearedTheSession)
 {
-    auto* automatic = prepareAutomatic(); ASSERT_NE(automatic, nullptr);
-    auto count = std::make_shared<int>(0);
-    QObject::connect(automatic, &passwall::services::AutomaticBackupCoordinator::completed, automatic,
-        [count](const QString&, passwall::services::BackupResult result) {
-            EXPECT_EQ(result.outcome, passwall::services::BackupOutcome::Published); ++*count;
+    using namespace passwall::services;
+    ASSERT_NO_FATAL_FAILURE(prepareGenerationalAutomatic(true));
+    auto* automatic = window->findChild<AutomaticBackupCoordinator*>();
+    ASSERT_NE(automatic, nullptr);
+    QVector<MutationBackupResult> results;
+    int starts = 0;
+    QObject observer;
+    QObject::connect(automatic, &AutomaticBackupCoordinator::activityChanged,
+        &observer, [&](bool active) {
+            if (!active) return;
+            ++starts;
+            EXPECT_FALSE(window->acquireLease().unlocked);
+            EXPECT_FALSE(inactivity()->isActive());
+            EXPECT_TRUE(window->findChild<QLineEdit*>("unlockPasswordEdit")->text().isEmpty());
         });
+    QObject::connect(automatic, &AutomaticBackupCoordinator::mutationBatchSettled,
+        &observer, [&](MutationBackupResult result) { results.push_back(std::move(result)); });
+    button("lockVaultButton")->click();
+    EXPECT_FALSE(window->acquireLease().unlocked);
+    EXPECT_FALSE(automatic->isActive());
+    ASSERT_TRUE(until([&] { return !results.isEmpty(); }, 10000));
+    EXPECT_EQ(starts, 1);
+    expectConfirmedGeneration(results);
+}
+TEST_F(ManualVaultExportTest, GenerationalBackupFollowsInactivityCleanupWithoutRearmingTheTimer)
+{
+    using namespace passwall::services;
+    ASSERT_NO_FATAL_FAILURE(prepareGenerationalAutomatic(true));
+    auto* automatic = window->findChild<AutomaticBackupCoordinator*>();
+    ASSERT_NE(automatic, nullptr);
+    QVector<MutationBackupResult> results;
+    QObject observer;
+    QObject::connect(automatic, &AutomaticBackupCoordinator::mutationBatchSettled,
+        &observer, [&](MutationBackupResult result) { results.push_back(std::move(result)); });
     ASSERT_TRUE(QMetaObject::invokeMethod(inactivity(), "timeout", Qt::DirectConnection));
     EXPECT_FALSE(window->acquireLease().unlocked);
-    ASSERT_TRUE(until([&] { return *count == 1; })); EXPECT_FALSE(inactivity()->isActive());
+    ASSERT_TRUE(until([&] { return !results.isEmpty(); }, 10000));
+    expectConfirmedGeneration(results);
 }
-TEST_F(ManualVaultExportTest, AutomaticBackupDoesNotRunBeforeTheExternalCleanupAcknowledgement)
+TEST_F(ManualVaultExportTest, GenerationalBackupDoesNotRunBeforeTheExternalCleanupAcknowledgement)
 {
-    auto* automatic = prepareAutomatic(); ASSERT_NE(automatic, nullptr);
+    using namespace passwall::services;
+    ASSERT_NO_FATAL_FAILURE(prepareGenerationalAutomatic(true));
+    auto* automatic = window->findChild<AutomaticBackupCoordinator*>();
+    ASSERT_NE(automatic, nullptr);
+    QVector<MutationBackupResult> results;
     auto acknowledged = std::make_shared<bool>(false);
-    auto done = std::make_shared<bool>(false);
-    QObject::connect(automatic, &passwall::services::AutomaticBackupCoordinator::activityChanged, automatic,
-        [acknowledged](bool active) { if (active) EXPECT_TRUE(*acknowledged); });
-    QObject::connect(automatic, &passwall::services::AutomaticBackupCoordinator::completed, automatic,
-        [done](const QString&, passwall::services::BackupResult result) {
-            EXPECT_EQ(result.outcome, passwall::services::BackupOutcome::Published); *done = true;
+    int starts = 0;
+    QObject observer;
+    QObject::connect(automatic, &AutomaticBackupCoordinator::activityChanged,
+        &observer, [&](bool active) {
+            if (active) {
+                ++starts;
+                EXPECT_TRUE(*acknowledged);
+                EXPECT_FALSE(window->acquireLease().unlocked);
+            }
         });
-    window->requestExternalLock([acknowledged](bool cleaned) { EXPECT_TRUE(cleaned); *acknowledged = true; });
-    EXPECT_FALSE(*acknowledged); EXPECT_FALSE(automatic->isActive());
-    ASSERT_TRUE(until([&] { return *done; })); EXPECT_TRUE(*acknowledged);
+    QObject::connect(automatic, &AutomaticBackupCoordinator::mutationBatchSettled,
+        &observer, [&](MutationBackupResult result) { results.push_back(std::move(result)); });
+    window->requestExternalLock([acknowledged](bool cleaned) {
+        EXPECT_TRUE(cleaned); *acknowledged = true;
+    });
+    EXPECT_FALSE(*acknowledged);
+    EXPECT_FALSE(automatic->isActive());
+    ASSERT_TRUE(until([&] { return !results.isEmpty(); }, 10000));
+    EXPECT_TRUE(*acknowledged);
+    EXPECT_EQ(starts, 1);
+    expectConfirmedGeneration(results);
 }
-TEST_F(ManualVaultExportTest, AutomaticBackupDefersDuringSystemTransitionAndNeverUnlocksOnResume)
+TEST_F(ManualVaultExportTest, GenerationalBackupAfterSystemTransitionNeverReopensTheVault)
 {
-    auto* automatic = prepareAutomatic(); ASSERT_NE(automatic, nullptr);
-    auto done = std::make_shared<bool>(false);
-    QObject::connect(automatic, &passwall::services::AutomaticBackupCoordinator::completed, automatic,
-        [done](const QString&, passwall::services::BackupResult result) {
-            EXPECT_EQ(result.outcome, passwall::services::BackupOutcome::Published); *done = true;
+    using namespace passwall::services;
+    ASSERT_NO_FATAL_FAILURE(prepareGenerationalAutomatic(true));
+    auto* automatic = window->findChild<AutomaticBackupCoordinator*>();
+    ASSERT_NE(automatic, nullptr);
+    QVector<MutationBackupResult> results;
+    bool secretsCleared = false;
+    int starts = 0;
+    QObject observer;
+    QObject::connect(window.get(), &MainWindow::lifecycleSecretsCleared,
+        &observer, [&] { secretsCleared = true; });
+    QObject::connect(automatic, &AutomaticBackupCoordinator::activityChanged,
+        &observer, [&](bool active) {
+            if (!active) return;
+            ++starts;
+            EXPECT_TRUE(secretsCleared);
+            EXPECT_FALSE(window->acquireLease().unlocked);
+            EXPECT_FALSE(inactivity()->isActive());
         });
+    QObject::connect(automatic, &AutomaticBackupCoordinator::mutationBatchSettled,
+        &observer, [&](MutationBackupResult result) { results.push_back(std::move(result)); });
     window->setLifecycleProtectionAvailable(false);
-    QApplication::processEvents(); QApplication::processEvents();
-    EXPECT_FALSE(window->acquireLease().unlocked); EXPECT_FALSE(automatic->isActive()); EXPECT_FALSE(*done);
+    EXPECT_TRUE(secretsCleared);
+    EXPECT_FALSE(window->acquireLease().unlocked);
+    EXPECT_FALSE(automatic->isActive());
+    // No secret is needed for an already committed generation. A simulated
+    // lifecycle transition is not a reason to reauthenticate or to reopen
+    // the vault; the copy may complete independently of system availability.
+    ASSERT_TRUE(until([&] { return !results.isEmpty(); }, 10000));
+    EXPECT_EQ(starts, 1);
+    expectConfirmedGeneration(results);
     window->setLifecycleProtectionAvailable(true);
-    ASSERT_TRUE(until([&] { return *done; })); EXPECT_FALSE(window->acquireLease().unlocked);
+    EXPECT_FALSE(window->acquireLease().unlocked);
+    EXPECT_FALSE(inactivity()->isActive());
+    EXPECT_FALSE(until([&] { return results.size() != 1 || starts != 1; }, 300));
 }
 } // namespace

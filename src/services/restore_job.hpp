@@ -28,7 +28,10 @@ public:
     explicit RestoreJob(QString trustedWorker, QObject* parent = nullptr);
     ~RestoreJob() override;
     bool start(VaultReplacementAuthorization authority, const QString& source,
-               core::SecureBuffer password, const QString& precaution);
+               core::SecureBuffer password);
+    // Startup only: no authority, password or reservation is admitted.
+    bool preinitialize();
+    [[nodiscard]] bool isPrepared() const noexcept;
     void cancel();
     [[nodiscard]] bool isActive() const noexcept { return active_; }
     [[nodiscard]] RestoreCleanup cleanup() const noexcept { return cleanup_; }
@@ -37,6 +40,7 @@ public:
     static QString siblingApplicationPath();
     static bool validateInstallation(const QString& worker, const QString& application, QString& error);
 signals:
+    void admissionFinished(bool accepted); // Startup only; no restoration result.
     void phaseChanged(passwall::services::ReplacementCheckpoint phase);
     void cancellationReceived();
     void secretsCleared(passwall::services::RestoreCleanup proof);
@@ -50,6 +54,8 @@ private:
     std::function<void()> terminationObserver_;
     QString worker_, startError_;
     QPointer<RestoreProcessSession> session_;
+    RestoreProcessSession* createSession();
+    bool preinitializationAttempted_ = false;
     bool started_ = false, active_ = false;
     RestoreCleanup cleanup_ = RestoreCleanup::Pending;
 };

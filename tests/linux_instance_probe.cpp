@@ -1,4 +1,5 @@
 #include "platform/linux_instance_lock.hpp"
+#include "platform/linux_process_memory.hpp"
 #include "platform/session_lock_service.hpp"
 #include "posix_test_io.hpp"
 
@@ -20,6 +21,10 @@ int main(int argc, char** argv)
         return 3;
     }
     QCoreApplication application(argc, argv);
+    // Test-only option: reproduce the production instance owner's protection
+    // without touching the actual per-user runtime directory or GUI.
+    if (qEnvironmentVariableIsSet("PW_INSTANCE_PROBE_PROTECT_MEMORY")
+        && !passwall::platform::protectProcessMemory()) return 6;
     QLocalServer socket;
     std::unique_ptr<passwall::platform::SessionLockService> control;
     if (argc >= 3) {

@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QFile>
+#include <QEventLoop>
 #include <QProcess>
 #include <QSocketNotifier>
 #include <QThread>
@@ -22,41 +23,34 @@ namespace wire = restore_protocol;
 
 class RestoreProcessSession final : public QObject {
 public:
-    RestoreProcessSession(RestoreJob* job, VaultReplacementAuthorization authority,
-        core::SecureBuffer password, QString source, QString precaution, int parent, int child)
-        : job_(job), authority_(std::move(authority)), password_(std::move(password)),
-          cleanupObserver_(job->cleanupObserver_), terminationObserver_(job->terminationObserver_),
-          fd_(parent), child_(child), read_(parent, QSocketNotifier::Read, this),
+    RestoreProcessSession(RestoreJob* job, int parent, int child)
+        : job_(job), password_(0), fd_(parent), child_(child), read_(parent, QSocketNotifier::Read, this),
           write_(parent, QSocketNotifier::Write, this)
     {
-        QString failure;
-        auto grant = RestoreDelegation::issue(authority_, failure);
-        if (grant.isEmpty()) throw std::runtime_error("Invalid restoration delegation");
-        operation_ = grant["operation"].toString();
-        session_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        begin_ = {{"v", 1}, {"grant", grant}, {"source", source}, {"precaution", precaution},
-            {"size", int(password_.size())}, {"operation", operation_}, {"session", session_}};
-        const auto handles = RestoreDelegation::handles(authority_);
-        process_.setChildProcessModifier([handles, child] {
-            for (int fd : {child, handles[0], handles[1]})
-                if (fd < 64 || ::fcntl(fd, F_SETFD, 0) != 0) ::_exit(127);
+        process_.setChildProcessModifier([child] {
+            if (child < 64 || ::fcntl(child, F_SETFD, 0) != 0) ::_exit(127);
         });
         process_.setStandardInputFile(QProcess::nullDevice());
         process_.setStandardOutputFile(QProcess::nullDevice());
         process_.setStandardErrorFile(QProcess::nullDevice());
-        write_.setEnabled(false);
+        read_.setEnabled(false); write_.setEnabled(false);
+        admissionTimer_.setSingleShot(true);
+        connect(&admissionTimer_, &QTimer::timeout, this, [this] {
+            failAdmission(QStringLiteral("Admission locale du worker interrompue : délai de démarrage dépassé. Aucune délégation transmise ; redémarrer PassWall."));
+        });
         connect(&read_, &QSocketNotifier::activated, this, [this] { receive(); });
         connect(&write_, &QSocketNotifier::activated, this, [this] { pump(); });
         connect(&process_, &QProcess::started, this, [this] {
             ::close(std::exchange(child_, -1));
             if (cancelled_) return;
-            try { queue(wire::Begin, begin_); begin_ = {}; }
-            catch (...) { broken(); }
+            read_.setEnabled(true);
         });
         connect(&process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
             if (e == QProcess::FailedToStart) {
-                markClean(RestoreCleanup::ConfirmedProcessTermination);
-                report({RestoreOutcome::Refused, {}, QStringLiteral("Auxiliaire de restauration impossible à démarrer."), true});
+                if (engaged_) {
+                    markClean(RestoreCleanup::ConfirmedProcessTermination);
+                    report({RestoreOutcome::Refused, {}, QStringLiteral("Auxiliaire de restauration impossible à démarrer."), true});
+                } else admissionFailure_ = QStringLiteral("Auxiliaire de restauration impossible à démarrer.");
                 stopped();
             }
         });
@@ -66,10 +60,11 @@ public:
                 // follow the cleanup record in the socket's kernel buffer.
                 for (int i = 0; i < 16 && read_.isEnabled(); ++i) receive();
                 // Actual OS termination, not kill() or a semantic result.
-                markClean(RestoreCleanup::ConfirmedProcessTermination);
-                if (!reported_) {
+                if (engaged_) markClean(RestoreCleanup::ConfirmedProcessTermination);
+                if (engaged_ && !reported_) {
                     if (!invalid_ && terminal_ && code == 0 && status == QProcess::NormalExit)
                         report(result_);
+                    else if (!admissionFailure_.isEmpty()) report(unknown(admissionFailure_, false));
                     else if (status == QProcess::NormalExit && code == 77 && !protocolBytesReceived_)
                         report(unknown(QStringLiteral("Admission locale du worker refusée [exit=77] ; vérifier les permissions 0755 et redémarrer PassWall après compilation ou déploiement."), false));
                     else report(unknown(QStringLiteral("Supervision de restauration incertaine [exit=%1, crash=%2] ; inspecter la récupération.")
@@ -82,15 +77,48 @@ public:
             if (process_.state() == QProcess::NotRunning) return;
             if (stage_++ == 0) { process_.terminate(); escalation_.start(wire::terminateMs); }
             else if (stage_ == 2) { process_.kill(); escalation_.start(wire::unknownMs); }
-            else report(unknown(QStringLiteral("Arrêt non confirmé ; secrets et remplacement potentiellement en cours.")));
+            else if (engaged_) report(unknown(QStringLiteral("Arrêt non confirmé ; secrets et remplacement potentiellement en cours.")));
         });
         connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, [this] {
-            cancel(); if (process_.state() != QProcess::NotRunning) process_.kill();
+            cancel();
+            if (!engaged_ && process_.state() != QProcess::NotRunning)
+                process_.waitForFinished(wire::cooperativeMs);
+            if (process_.state() != QProcess::NotRunning) {
+                process_.kill();
+                if (!engaged_) process_.waitForFinished(wire::terminateMs);
+            }
         });
     }
     ~RestoreProcessSession() override {
         if (fd_ >= 0) ::close(fd_);
         if (child_ >= 0) ::close(child_);
+    }
+    [[nodiscard]] bool available() const noexcept {
+        return admitted_ && !engaged_ && !cancelled_ && !invalid_
+            && process_.state() == QProcess::Running
+            && restore_executable_trust::executableMatches(process_.program(), workerIdentity_)
+                == restore_executable_trust::Failure::None;
+    }
+    void engage(VaultReplacementAuthorization authority, const QString& source,
+                core::SecureBuffer password) {
+        if (engaged_ || cancelled_ || !job_) throw std::runtime_error("Worker unavailable");
+        QString failure;
+        auto grant = RestoreDelegation::issue(authority, failure);
+        if (grant.isEmpty()) throw std::runtime_error("Invalid restoration delegation");
+        const auto operation = grant["operation"].toString();
+        const auto session = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QJsonObject begin{{"v", wire::version}, {"grant", grant}, {"source", source},
+            {"size", int(password.size())}, {"operation", operation}, {"session", session}};
+        // Finish potentially throwing preparation before accepting the secret and authority.
+        auto cleanup = job_->cleanupObserver_;
+        auto termination = job_->terminationObserver_;
+        operation_ = operation; session_ = session;
+        queued_.emplace_back(wire::Begin, std::move(begin));
+        cleanupObserver_ = std::move(cleanup); terminationObserver_ = std::move(termination);
+        authority_ = std::move(authority); password_ = std::move(password);
+        engaged_ = true;
+        reservationsPending_ = true;
+        if (admitted_) write_.setEnabled(true); // No synchronous callback before start() returns.
     }
     void launch(const QString& program) {
         if (cancelled_) {
@@ -98,16 +126,16 @@ public:
             result_.replacement.outcome = ReplacementOutcome::CancelledBeforeEngagement;
             result_.replacement.operationId = operation_;
             result_.replacementStatusKnown = true; // Parent proves no child was launched.
-            markClean(RestoreCleanup::ConfirmedProcessTermination);
-            report(result_); stopped(); return;
+            if (engaged_) { markClean(RestoreCleanup::ConfirmedProcessTermination); report(result_); }
+            stopped(); return;
         }
-        const auto handles = RestoreDelegation::handles(authority_);
-        process_.start(program, {"--restore-v1", QString::number(child_),
-            QString::number(handles[0]), QString::number(handles[1])});
+        admissionTimer_.start(wire::admissionMs);
+        process_.start(program, {"--restore-v3", QString::number(child_)});
     }
     void cancel() {
         if (cancelled_) return;
-        cancelled_ = true;
+        cancelled_ = true; admissionTimer_.stop();
+        if (!admitted_ || !engaged_) read_.setEnabled(false);
         // A half-close also interrupts a truncated password safely: never append
         // a cancel frame into the remaining raw password bytes.
         password_ = core::SecureBuffer(0); outgoing_.clear(); queued_.clear();
@@ -136,11 +164,24 @@ private:
         if (job_) emit job_->finished(std::move(result));
     }
     void stopped() {
-        read_.setEnabled(false); write_.setEnabled(false); escalation_.stop();
+        read_.setEnabled(false); write_.setEnabled(false); escalation_.stop(); admissionTimer_.stop();
         authority_.reset(); // Process is NotRunning; final owner can release locks.
         if (terminationObserver_) { try { terminationObserver_(); } catch (...) {} }
-        if (job_) { job_->active_ = false; emit job_->processTerminated(); }
+        if (job_) {
+            job_->active_ = false; job_->session_.clear();
+            if (!engaged_ && !admitted_) {
+                job_->startError_ = admissionFailure_.isEmpty()
+                    ? QStringLiteral("Admission locale du worker non confirmée ; redémarrer PassWall.")
+                    : admissionFailure_;
+                emit job_->admissionFinished(false);
+            }
+            if (job_) emit job_->processTerminated();
+        }
         deleteLater();
+    }
+    void failAdmission(QString diagnostic) {
+        admissionFailure_ = std::move(diagnostic);
+        broken();
     }
     void broken() {
         invalid_ = true; read_.setEnabled(false); cancel();
@@ -153,6 +194,31 @@ private:
     void pump() noexcept {
         try {
             if (cancelled_) return;
+            if (!admitted_) {
+                if (!helloAccepted_ || parentAcknowledged_) { write_.setEnabled(false); return; }
+                if (engaged_ && !RestoreDelegation::current(authority_)) { cancel(); return; }
+                const char marker = wire::parentAdmission;
+                const auto n = ::send(fd_, &marker, 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+                if (n != 1) {
+                    failAdmission(QStringLiteral("Admission locale du worker interrompue : canal privé indisponible. Aucune délégation transmise.")); return;
+                }
+                parentAcknowledged_ = true;
+                write_.setEnabled(false);
+                // Keep the admission timer and credential checks active until
+                // this same worker confirms that it has protected itself.
+                return;
+            }
+            if (reservationsPending_) {
+                if (!RestoreDelegation::current(authority_)) { cancel(); return; }
+                const auto result = wire::sendReservations(fd_, RestoreDelegation::handles(authority_));
+                if (result == wire::ReservationSend::Retry) return;
+                if (result != wire::ReservationSend::Sent) { broken(); return; }
+                reservationsPending_ = false;
+                // Leave Begin queued for a later writable event. Never resend
+                // descriptors once the kernel has accepted the marker.
+                return;
+            }
             if (outgoing_.isEmpty() && !sendingPassword_ && !queued_.empty()) {
                 auto [type, object] = std::move(queued_.front()); queued_.pop_front();
                 auto bytes = QJsonDocument(object).toJson(QJsonDocument::Compact);
@@ -183,6 +249,46 @@ private:
     }
     void receive() noexcept {
         try {
+            if (!admitted_) {
+                // The worker must wait for our acknowledgement. No operational
+                // bytes or delegated authority may precede mutual admission.
+                const auto pid = process_.processId();
+                if (helloAccepted_) {
+                    if (!parentAcknowledged_) {
+                        failAdmission(QStringLiteral("Admission locale du worker refusée : message prématuré. Aucune délégation transmise.")); return;
+                    }
+                    const auto confirmation = wire::receiveWorkerHello(fd_, pid_t(pid), ::geteuid(), wire::workerProtected);
+                    if (confirmation == wire::HelloReceive::Retry) return;
+                    if (confirmation != wire::HelloReceive::Accepted || !wire::enableHelloCredentials(fd_, false)) {
+                        failAdmission(QStringLiteral("Protection mémoire du worker non confirmée. Aucune délégation transmise ; redémarrer PassWall.")); return;
+                    }
+                    admitted_ = true; admissionTimer_.stop();
+                    if (engaged_) write_.setEnabled(true);
+                    else if (job_) emit job_->admissionFinished(true);
+                    return;
+                }
+                const auto hello = wire::receiveWorkerHello(fd_, pid_t(pid), ::geteuid());
+                if (hello == wire::HelloReceive::Retry) return;
+                if (hello == wire::HelloReceive::Closed) { read_.setEnabled(false); cancel(); return; }
+                if (hello != wire::HelloReceive::Accepted || pid <= 0) {
+                    failAdmission(QStringLiteral("Admission locale du worker refusée : identité du message non confirmée. Aucune délégation transmise.")); return;
+                }
+                using namespace restore_executable_trust;
+                if (const auto failure = processExecutable(pid_t(pid), process_.program(), &workerIdentity_); failure != Failure::None) {
+                    failAdmission(QStringLiteral("Admission locale du worker refusée : %1 Aucune délégation transmise ; redémarrer PassWall.")
+                        .arg(diagnostic(failure, QStringLiteral("de restauration")))); return;
+                }
+                helloAccepted_ = true;
+                write_.setEnabled(true); pump();
+                return;
+            }
+            if (!engaged_) {
+                // An idle worker may only wait. Any byte or EOF is terminal.
+                char unexpected;
+                const auto n = ::recv(fd_, &unexpected, 1, MSG_DONTWAIT);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return;
+                broken(); return;
+            }
             // Fixed retained bound, check header/type BEFORE reading payload.
             for (;;) {
                 const qsizetype need = incoming_.size() < 5 ? 5 - incoming_.size()
@@ -269,6 +375,7 @@ private:
             if (job_) emit job_->resultReceived(result_);
         } else broken();
     }
+    restore_executable_trust::ExecutableIdentity workerIdentity_;
     QPointer<RestoreJob> job_;
     VaultReplacementAuthorization authority_;
     core::SecureBuffer password_;
@@ -278,15 +385,15 @@ private:
     std::size_t passwordWritten_ = 0;
     QSocketNotifier read_, write_;
     QProcess process_;
-    QTimer escalation_;
-    QString operation_, session_;
-    QJsonObject begin_;
+    QTimer escalation_, admissionTimer_;
+    QString operation_, session_, admissionFailure_;
     QByteArray incoming_, outgoing_;
     std::deque<std::pair<wire::Type, QJsonObject>> queued_;
     RestoreResult result_;
     bool ready_ = false, received_ = false, cleaned_ = false, terminal_ = false;
     bool sendingPassword_ = false, cancelled_ = false, cancelReceived_ = false, invalid_ = false, reported_ = false;
-    bool protocolBytesReceived_ = false;
+    bool protocolBytesReceived_ = false, reservationsPending_ = false;
+    bool helloAccepted_ = false, parentAcknowledged_ = false, admitted_ = false, engaged_ = false;
 };
 
 QString RestoreJob::siblingWorkerPath() { return QCoreApplication::applicationDirPath() + "/passwall_restore_worker"; }
@@ -309,8 +416,40 @@ void RestoreJob::cancel() {
     if (QThread::currentThread() != thread()) qFatal("Restoration cancellation must run on its owner thread");
     if (session_) session_->cancel();
 }
+bool RestoreJob::isPrepared() const noexcept {
+    return preinitializationAttempted_ && !started_ && session_ && session_->available();
+}
+bool RestoreJob::preinitialize() try {
+    if (QThread::currentThread() != thread()) qFatal("Restoration must initialize on its owner thread");
+    if (started_ || preinitializationAttempted_) return false;
+    preinitializationAttempted_ = true;
+    const auto trust = restore_executable_trust::executable(worker_);
+    if (!QDir::isAbsolutePath(worker_) || worker_.contains(QChar::Null) || worker_.toUtf8().size() > 4096
+        || trust != restore_executable_trust::Failure::None) {
+        startError_ = QStringLiteral("Auxiliaire de restauration non admissible ; redémarrer PassWall."); return false;
+    }
+    std::unique_ptr<RestoreProcessSession> session(createSession());
+    if (!session) return false;
+    QEventLoop loop;
+    QTimer deadline; deadline.setSingleShot(true);
+    connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
+    connect(this, &RestoreJob::admissionFinished, &loop, &QEventLoop::quit);
+    connect(this, &RestoreJob::processTerminated, &loop, &QEventLoop::quit);
+    QTimer::singleShot(0, session.get(), [s = session.get(), program = worker_] { s->launch(program); });
+    session_ = session.release();
+    deadline.start(wire::admissionMs + wire::terminateMs);
+    loop.exec(QEventLoop::ExcludeUserInputEvents);
+    if (isPrepared()) return true;
+    cancel();
+    if (startError_.isEmpty()) startError_ = QStringLiteral("Admission initiale du worker non confirmée ; redémarrer PassWall.");
+    return false;
+} catch (...) {
+    cancel();
+    startError_ = QStringLiteral("Préinitialisation de la restauration interrompue ; redémarrer PassWall.");
+    return false;
+}
 bool RestoreJob::start(VaultReplacementAuthorization authority, const QString& source,
-    core::SecureBuffer password, const QString& precaution)
+    core::SecureBuffer password)
 try {
     if (QThread::currentThread() != thread()) qFatal("Restoration must start on its owner thread");
     if (started_) return false;
@@ -318,41 +457,62 @@ try {
     const auto path = [](const QString& p) { return QDir::isAbsolutePath(p) && !p.contains(QChar::Null) && p.toUtf8().size() <= 4096; };
     using namespace restore_executable_trust;
     const auto workerTrust = executable(worker_);
-    if (!path(worker_) || !path(source) || (!precaution.isEmpty() && !path(precaution))
+    if (!path(worker_) || !path(source)
         || password.empty() || password.size() > wire::passwordLimit
         || workerTrust != Failure::None) {
         if (workerTrust != Failure::None)
             startError_ = diagnostic(workerTrust, QStringLiteral("L'auxiliaire de restauration"));
         else startError_ = QStringLiteral("Chemins ou taille de mot de passe invalides.");
+        if (preinitializationAttempted_) cancel();
         return false;
     }
+    if (preinitializationAttempted_) {
+        if (!session_ || !session_->available()) {
+            startError_ = QStringLiteral("Restauration indisponible ; redémarrer PassWall."); cancel(); return false;
+        }
+        session_->engage(std::move(authority), source, std::move(password));
+        active_ = true;
+        return true;
+    }
+    std::unique_ptr<RestoreProcessSession> session(createSession());
+    if (!session) return false;
+    session->engage(std::move(authority), source, std::move(password));
+    QTimer::singleShot(0, session.get(), [s = session.get(), program = worker_] { s->launch(program); });
+    session_ = session.release(); active_ = true;
+    return true;
+} catch (...) {
+    if (preinitializationAttempted_) cancel();
+    startError_ = QStringLiteral("Délégation de restauration refusée.");
+    return false;
+}
+RestoreProcessSession* RestoreJob::createSession() try {
     int pair[2];
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) != 0) {
-        startError_ = QStringLiteral("Canal privé de restauration indisponible."); return false;
+        startError_ = QStringLiteral("Canal privé de restauration indisponible."); return nullptr;
     }
     const int parentFd = ::fcntl(pair[0], F_DUPFD_CLOEXEC, 64);
     const int childFd = ::fcntl(pair[1], F_DUPFD_CLOEXEC, 64);
     ::close(pair[0]); ::close(pair[1]);
     if (parentFd < 0 || childFd < 0) {
         if (parentFd >= 0) ::close(parentFd); if (childFd >= 0) ::close(childFd);
-        startError_ = QStringLiteral("Descripteurs privés indisponibles."); return false;
+        startError_ = QStringLiteral("Descripteurs privés indisponibles."); return nullptr;
     }
     try {
         struct StartupFds {
             int parent, child;
             ~StartupFds() noexcept { if (parent >= 0) ::close(parent); if (child >= 0) ::close(child); }
         } startup{parentFd, childFd};
-        auto session = std::make_unique<RestoreProcessSession>(this, std::move(authority), std::move(password), source, precaution, parentFd, childFd);
+        if (!wire::enableHelloCredentials(parentFd, true)) {
+            startError_ = QStringLiteral("Authentification du canal privé indisponible."); return nullptr;
+        }
+        auto session = std::make_unique<RestoreProcessSession>(this, parentFd, childFd);
         startup.parent = startup.child = -1; // Exactly one fd owner from here.
-        QTimer::singleShot(0, session.get(), [s = session.get(), program = worker_] { s->launch(program); });
-        session_ = session.get(); active_ = true;
-        session.release();
-        return true;
+        return session.release();
     } catch (...) {
-        startError_ = QStringLiteral("Délégation de restauration refusée."); return false;
+        startError_ = QStringLiteral("Délégation de restauration refusée."); return nullptr;
     }
 } catch (...) {
     startError_ = QStringLiteral("Préparation de l'auxiliaire interrompue.");
-    return false; // By-value password/authority unwind before returning to GUI.
+    return nullptr;
 }
 } // namespace passwall::services

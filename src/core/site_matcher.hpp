@@ -1,21 +1,26 @@
 #pragma once
 
 #include <QString>
-
-#include <string>
+#include <QUrl>
+#include <string_view>
 
 namespace passwall::core {
 
 class SiteMatcher final {
 public:
-    // Vérifie qu'une URL est valide et utilise HTTP ou HTTPS.
+    // Parse the requested URL once per native operation. QUrl internals remain
+    // ordinary Qt allocations; their complete erasure is not guaranteed.
+    class Origin final {
+    public:
+        explicit Origin(const QString& requestedUrl);
+        [[nodiscard]] bool valid() const noexcept { return valid_; }
+        [[nodiscard]] bool matches(std::string_view storedUrl) const;
+    private:
+        QUrl requested_;
+        bool valid_ = false;
+    };
     static bool isValidHttpUrl(const QString& url);
-
-    // Compare les origines : protocole, hôte et port.
-    // Une URL enregistrée sans protocole est interprétée comme HTTPS.
-    static bool matchesOrigin(
-        const QString& requestedUrl,
-        const std::string& storedUrl);
+    static bool matchesOrigin(const QString& requestedUrl, std::string_view storedUrl);
 };
 
 } // namespace passwall::core

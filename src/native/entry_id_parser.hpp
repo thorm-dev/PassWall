@@ -13,3 +13,7 @@ bool parseCanonicalEntryId(
     models::EntryId& entryId);
 
 } // namespace passwall::native
+
+namespace passwall::native {
+bool parseCanonicalEntryId(std::string_view text, models::EntryId& entryId) noexcept;
+}
